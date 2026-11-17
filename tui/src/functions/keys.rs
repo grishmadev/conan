@@ -6,7 +6,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
     App,
-    functions::{ConfirmMode, InputMode, LoadingMode},
+    functions::{ConfirmMode, InputMode, LoadingMode, tui_handler::ManageIPC},
     matches::{Mode, PaletteCommand, Screen, Tab},
 };
 
@@ -681,9 +681,23 @@ impl Keys for App {
                             _ = self.sender.send(IPCCmd::Demote(*group_idx, *member_idx));
                         }
                         GroupOptions::RemoveMember => {
-                            _ = self
-                                .sender
-                                .send(IPCCmd::RemoveFromGroup(*group_idx, *member_idx));
+                            let group_id = if let Some(group) = self.groups.get(*group_idx as usize)
+                            {
+                                group.id
+                            } else {
+                                self.notification =
+                                    Some(("Group not found.".to_string(), Instant::now()));
+                                return Ok(());
+                            };
+                            let peer_id =
+                                if let Some(peer) = self.contacts.get(*member_idx as usize) {
+                                    peer.id
+                                } else {
+                                    self.notification =
+                                        Some(("Peer not found.".to_string(), Instant::now()));
+                                    return Ok(());
+                                };
+                            _ = self.sender.send(IPCCmd::RemoveFromGroup(group_id, peer_id));
                         }
                     }
                     *selected_option = None;

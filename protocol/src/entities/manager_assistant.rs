@@ -1,6 +1,7 @@
 use crate::{
     comm::{
         enums::{
+            custom_message::CustomMsg,
             error::ConanError,
             internal::Internal,
             ipccmd::IPCCmd,
@@ -31,7 +32,8 @@ use conandatabase::{
     rusqlite::Connection,
 };
 use openmls::{
-    group::{GroupId, MlsGroup},
+    framing::ApplicationMessage,
+    group::{GroupId, MlsGroup, QueuedProposal, StagedCommit},
     messages::proposals::Proposal,
     prelude::{
         DeserializeBytes, KeyPackage, MlsMessageBodyOut, MlsMessageIn, ProcessedMessageContent,
@@ -40,12 +42,14 @@ use openmls::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
+use safelog::DisplayRedacted;
 use std::{
     collections::HashMap,
     error::Error,
     sync::{Arc, RwLock},
 };
 use tokio::sync::broadcast;
+use tor_hsservice::HsId;
 use tor_llcrypto::pk::ed25519::ExpandedKeypair;
 pub struct CommandHandler<C = JsonCodec>
 where
@@ -275,7 +279,7 @@ impl CommandHandler {
         table.add_peer(&peer.address);
         if let Ok(mut groups) = self.groups.write() {
             groups.insert(db_group.id, (mlsgrp, table));
-        };
+        }
         // the group is already saved in initializers database
         // so it can be retrieved
         let db_group = self.dbconn.get_group_by_group_id(group_id)?;
@@ -330,14 +334,38 @@ impl CommandHandler {
         };
         let message = mls_msg.clone().try_into_protocol_message()?;
         let processed_message = group.process_message(&self.provider, message)?;
-        // let sender = processed_message.sender();
         let sender_addr = processed_message.credential().to_addr();
         let content = processed_message.into_content();
         match content {
+            // Application message will always send `CustomMsg`
             ProcessedMessageContent::ApplicationMessage(msg) => {
-                Log::debug("Application Message");
-                let content = msg.into_bytes();
-                let data = String::from_utf8_lossy(&content).to_string();
+                self.process_application_message(peer_idx, group_id, msg, &sender_addr)?;
+            }
+            ProcessedMessageContent::ProposalMessage(proposal) => {
+                self.handle_proposal_message(group_id, &proposal, &sender_addr)?;
+            }
+            ProcessedMessageContent::StagedCommitMessage(commit) => {
+                self.handle_staged_commit_messsage(group_id, &sender_addr, *commit)?;
+            }
+            _ => {}
+        }
+        // forwarding whatever message we get to other members
+        self.forward_message(raw_msg, dbgroup.id, group)?;
+        Ok(())
+    }
+
+    fn process_application_message(
+        &self,
+        peer_idx: u16,
+        group_id: &[u8],
+        msg: ApplicationMessage,
+        sender_addr: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        Log::debug("Application Message");
+        let content = msg.into_bytes();
+        let data: CustomMsg = from_bytes(&content)?;
+        match data {
+            CustomMsg::Text(data) => {
                 let dbgroup = self.dbconn.get_group_by_group_id(group_id)?;
                 ConanNotif::Text(dbgroup.name.clone(), data.clone()).notify()?;
                 let gc = GroupChat {
@@ -349,86 +377,114 @@ impl CommandHandler {
                 };
                 self.dbconn.insert_group_chat(gc)?;
             }
-            ProcessedMessageContent::ProposalMessage(proposal) => {
-                Log::debug(&format!(
-                    "Proposal Message: {:?}",
-                    proposal.proposal().proposal_type()
-                ));
-                // for now we only act on members asking to leave on their own
-                if !matches!(proposal.proposal(), Proposal::SelfRemove) {
-                    return Ok(());
-                }
-                if group.am_i_admin().is_err() {
-                    return Ok(());
-                }
-                // The proposal sender is the member that wants to leave. Resolve it
-                // to a peer and remove it from the group, producing a removal commit.
-                let sender_peer = self
-                    .dbconn
-                    .get_peer_from_addr(&sender_addr)?
-                    .ok_or(ConanGroupError::NotFound)?;
-                let commit = group.remove_member(&sender_peer, &self.provider, &self.signer)?;
-
-                let members = group.get_members()?;
-                let peers = self.peers.read().unwrap();
-                for m in &members {
-                    let dbpeer = self
-                        .dbconn
-                        .get_peer_from_addr(m)?
-                        .ok_or(ConanGroupError::NotFound)?;
-                    // skip self; the leaving member is already gone from `members`
-                    if dbpeer.id == 1 {
-                        continue;
-                    }
-                    if let Some(peer) = peers.get(&dbpeer.id) {
-                        peer.command_sender.send(SlaveCmd::Msg(Msg::GroupAction(
-                            group.group_id().to_vec(),
-                            commit.tls_serialize_detached()?,
-                        )))?;
-                    }
-                }
-                // keep the local database in sync with the MLS group state
-                self.dbconn.remove_member(sender_peer.id, dbgroup.id)?;
+            CustomMsg::RemoveFromGroup(group_id, peer_addr) => {
+                self.handle_removed_from_group(sender_addr, peer_addr, &group_id)?;
             }
-            ProcessedMessageContent::StagedCommitMessage(commit) => {
-                Log::debug("Staged Commit Message");
-                if !group.is_admin(&sender_addr)? {
-                    let db_peer = self
-                        .dbconn
-                        .get_peer_from_addr(&sender_addr)?
-                        .ok_or(ConanGroupError::NotFound)?;
-                    self.msg_sen.send(IPCRes::Error(format!(
-                        "Caution: {} tried to pass admin actions",
-                        db_peer.name
-                    )))?;
-                    return Err(ConanGroupError::NotAdmin.into());
-                }
-                let commit = *commit;
-                for p in commit.add_proposals() {
-                    let kp = p.add_proposal().key_package();
-                    let cred = kp.leaf_node().credential().to_addr();
-                    let peer = if let Some(peer) = self.dbconn.get_peer_from_addr(&cred)? {
-                        peer
-                    } else {
-                        Peer::build(&generate_name(3..8), &cred, false)
-                    };
-                    self.dbconn.insert_member(dbgroup.id, peer, false)?;
-                }
-                for p in commit.remove_proposals() {
-                    let kp = p.remove_proposal();
-                    let member = group
-                        .member_at(kp.removed())
-                        .ok_or(ConanError::NotFound("Member".to_string()))?;
-                    let addr = member.credential.to_addr();
-                    let peer = self.dbconn.get_peer_from_addr(&addr)?.unwrap();
-                    self.dbconn.remove_member(peer.id, dbgroup.id)?;
-                }
-                group.merge_staged_commit(&self.provider, commit)?;
-            }
-            _ => {}
         }
-        // forwarding whatever message we get to other members
-        self.forward_message(raw_msg, dbgroup.id, group)?;
+        Ok(())
+    }
+
+    fn handle_proposal_message(
+        &self,
+        group_id: &[u8],
+        proposal: &QueuedProposal,
+        sender_addr: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut groups = self.groups.write().unwrap();
+        let dbgroup = self.dbconn.get_group_by_group_id(group_id)?;
+        let Some((group, _rt_table)) = groups.get_mut(&dbgroup.id) else {
+            self.asst_sndr
+                .send(Internal::Msg(Msg::InitiateGroup(dbgroup.group_id)))?;
+            return Err(ConanError::NotFound("Group".to_string()).into());
+        };
+        Log::debug(&format!(
+            "Proposal Message: {:?}",
+            proposal.proposal().proposal_type()
+        ));
+
+        // for now we only act on members asking to leave on their own
+        if !matches!(proposal.proposal(), Proposal::SelfRemove) {
+            return Ok(());
+        }
+        if group.am_i_admin().is_err() {
+            return Ok(());
+        }
+        // The proposal sender is the member that wants to leave. Resolve it
+        // to a peer and remove it from the group, producing a removal commit.
+        let sender_peer = self
+            .dbconn
+            .get_peer_from_addr(sender_addr)?
+            .ok_or(ConanGroupError::NotFound)?;
+        let commit = group.remove_member(&sender_peer, &self.provider, &self.signer)?;
+
+        let members = group.get_members()?;
+        let peers = self.peers.read().unwrap();
+        for m in &members {
+            let dbpeer = self
+                .dbconn
+                .get_peer_from_addr(m)?
+                .ok_or(ConanGroupError::NotFound)?;
+            // skip self; the leaving member is already gone from `members`
+            if dbpeer.id == 1 {
+                continue;
+            }
+            if let Some(peer) = peers.get(&dbpeer.id) {
+                peer.command_sender.send(SlaveCmd::Msg(Msg::GroupAction(
+                    group.group_id().to_vec(),
+                    commit.tls_serialize_detached()?,
+                )))?;
+            }
+        }
+        // keep the local database in sync with the MLS group state
+        self.dbconn.remove_member(sender_peer.id, dbgroup.id)?;
+        Ok(())
+    }
+
+    fn handle_staged_commit_messsage(
+        &self,
+        group_id: &[u8],
+        sender_addr: &str,
+        commit: StagedCommit,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut groups = self.groups.write().unwrap();
+        let dbgroup = self.dbconn.get_group_by_group_id(group_id)?;
+        let Some((group, _rt_table)) = groups.get_mut(&dbgroup.id) else {
+            self.asst_sndr
+                .send(Internal::Msg(Msg::InitiateGroup(dbgroup.group_id)))?;
+            return Err(ConanError::NotFound("Group".to_string()).into());
+        };
+        Log::debug("Staged Commit Message");
+        if !group.is_admin(sender_addr)? {
+            let db_peer = self
+                .dbconn
+                .get_peer_from_addr(sender_addr)?
+                .ok_or(ConanGroupError::NotFound)?;
+            self.msg_sen.send(IPCRes::Error(format!(
+                "Caution: {} tried to pass admin actions",
+                db_peer.name
+            )))?;
+            return Err(ConanGroupError::NotAdmin.into());
+        }
+        for p in commit.add_proposals() {
+            let kp = p.add_proposal().key_package();
+            let cred = kp.leaf_node().credential().to_addr();
+            let peer = if let Some(peer) = self.dbconn.get_peer_from_addr(&cred)? {
+                peer
+            } else {
+                Peer::build(&generate_name(3..8), &cred, false)
+            };
+            self.dbconn.insert_member(dbgroup.id, peer, false)?;
+        }
+        for p in commit.remove_proposals() {
+            let kp = p.remove_proposal();
+            let member = group
+                .member_at(kp.removed())
+                .ok_or(ConanError::NotFound("Member".to_string()))?;
+            let addr = member.credential.to_addr();
+            let peer = self.dbconn.get_peer_from_addr(&addr)?.unwrap();
+            self.dbconn.remove_member(peer.id, dbgroup.id)?;
+        }
+        group.merge_staged_commit(&self.provider, commit)?;
         Ok(())
     }
 
@@ -482,6 +538,7 @@ impl CommandHandler {
         id: u16,
         group: &mut MlsGroup,
     ) -> Result<(), Box<dyn Error>> {
+        Log::debug("Forwarding messages to other members");
         let mut members_to_send = vec![];
         {
             let dbmembers = self.dbconn.list_members(id)?;
@@ -509,6 +566,41 @@ impl CommandHandler {
         let members = self.dbconn.list_members(grp_id)?;
         for member in members {
             table.add_peer(&member.0.address);
+        }
+        Ok(())
+    }
+
+    /// Triggered when self is kicked out from a group
+    /// `peer_addr` - who to kick
+    /// `group_id` - from where to kick
+    pub fn handle_removed_from_group(
+        &self,
+        sender_addr: &str,
+        peer_addr: [u8; 32],
+        group_id: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        let sender = self.dbconn.get_peer_from_addr(sender_addr)?.unwrap();
+        let target_addr = HsId::from(peer_addr).display_redacted().to_string();
+        let dbgrp = self.dbconn.get_group_by_group_id(group_id)?;
+        let target_peer = self.dbconn.get_peer_from_addr(&target_addr)?.unwrap();
+        let self_peer = self.dbconn.get_peer_from_id(1).unwrap().unwrap();
+        let mut groups = self.groups.write().unwrap();
+        let (group, _) = groups.get_mut(&dbgrp.id).ok_or(ConanGroupError::NotFound)?;
+        // if sender is not an admin, do nothing
+        if !group.is_admin(&sender.address)? {
+            // FEATURE: make an alarming signal
+            // self.asst_sndr.send(Internal::Msg(Msg::Suspicious()));
+            return Ok(());
+        }
+        // check if target matches self address, then delete group
+        // NOTE: no use changing this, because removed member won't be receiving any messages anymore
+        if self_peer.address == target_peer.address {
+            group.delete(&self.openmls_store)?;
+            self.msg_sen.send(IPCRes::Notification(format!(
+                "You were kicked out from {}",
+                dbgrp.name
+            )))?;
+            self.dbconn.delete_group(dbgrp.id)?;
         }
         Ok(())
     }

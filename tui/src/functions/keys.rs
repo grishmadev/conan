@@ -6,7 +6,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
     App,
-    functions::{ConfirmMode, InputMode, LoadingMode, tui_handler::ManageIPC},
+    functions::{ConfirmMode, InputMode, LoadingMode},
     matches::{Mode, PaletteCommand, Screen, Tab},
 };
 
@@ -628,6 +628,8 @@ impl Keys for App {
         Ok(())
     }
 
+    // Adding a small exception because this is more organized
+    #[allow(clippy::too_many_lines)]
     fn handle_grpdsc_screen(&mut self, key: KeyEvent) -> std::io::Result<()> {
         let Screen::GroupDescription {
             ref mut selected_option,

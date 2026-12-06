@@ -209,8 +209,8 @@ impl App {
             .margin(1)
             .direction(Direction::Horizontal)
             .split(inner_block);
-        let selected = matches!(self.tab, Tab::Contact);
-        self.render_contact_list(f, chunks[0], selected);
+        let contact_selected = matches!(tab, Tab::Contact);
+        self.render_contact_list(f, chunks[0], contact_selected);
 
         let chat_block = Layout::default()
             .constraints([Constraint::Percentage(100), Constraint::Min(3)])
@@ -218,13 +218,12 @@ impl App {
             .split(chunks[1]);
 
         // right chunk
-        let selected = matches!(self.tab, Tab::Chat);
 
         if self.contact_idx.selected().is_some() {
-            self.render_chats(f, selected, chat_block[0]);
+            self.render_chats(f, !contact_selected, chat_block[0]);
             self.render_chat_bar(f, true, chat_block[1]);
         } else {
-            self.render_chats(f, selected, chunks[1]);
+            self.render_chats(f, !contact_selected, chunks[1]);
         }
 
         f.render_widget(main_block, area);
@@ -283,7 +282,7 @@ impl App {
                     selected_member,
                 );
             }
-            Screen::ConnectionScreen { ref peers } => {
+            Screen::ConnectionScreen { .. } => {
                 todo!()
                 // self.render_connection_screen(f);
             }
@@ -357,5 +356,62 @@ impl App {
             self.chats.clear();
         }
         Ok(())
+    }
+
+    fn wrap_text(&self, text: &str, max_width: usize) -> Vec<String> {
+        if text.is_empty() {
+            return vec![String::new()];
+        }
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut current_len = 0usize;
+
+        for word in text.split_whitespace() {
+            let word_len = word.chars().count();
+            if current_len == 0 {
+                if word_len <= max_width {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    // Hard-break single tokens longer than max_width
+                    for ch in word.chars() {
+                        if current_len == max_width {
+                            out.push(std::mem::take(&mut current));
+                            current_len = 0;
+                        }
+                        current.push(ch);
+                        current_len += 1;
+                    }
+                }
+            } else if current_len + 1 + word_len <= max_width {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                out.push(std::mem::take(&mut current));
+                current_len = 0;
+                if word_len <= max_width {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    for ch in word.chars() {
+                        if current_len == max_width {
+                            out.push(std::mem::take(&mut current));
+                            current_len = 0;
+                        }
+                        current.push(ch);
+                        current_len += 1;
+                    }
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            out.push(current);
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
     }
 }

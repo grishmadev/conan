@@ -94,8 +94,13 @@ pub enum Screen {
         options: Vec<GroupOptions>,
     },
     /// Shows all the connections in the entire app
-    ConnectionScreen {
-        peers: Vec<Peer>,
+    /// NOTE: Pending Completion
+    ConnectionScreen { peers: Vec<Peer> },
+    /// None Screen when nothing is shown
+    None {
+        /// Current mode for using keys
+        mode: Mode,
+        /// Currently active tab between sections
+        tab: Tab,
     },
-    None,
 }

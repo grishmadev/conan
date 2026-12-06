@@ -9,7 +9,7 @@ use conanprotocol::comm::enums::{ipccmd::IPCCmd, ipcres::IPCRes};
 use crate::{
     App,
     functions::{ConfirmMode, InputMode, LoadingMode},
-    matches::Screen,
+    matches::{Mode, Screen, Tab},
 };
 
 pub trait ManageIPC {
@@ -125,7 +125,10 @@ impl ManageIPC for App {
                     ..
                 }
             ) {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    mode: Mode::Normal,
+                    tab: Tab::Contact,
+                };
             }
         } else {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -155,7 +158,10 @@ impl ManageIPC for App {
                     ..
                 }
             ) {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    mode: Mode::Normal,
+                    tab: Tab::Contact,
+                };
             }
             self.notification = Some(("Connected.".to_string(), Instant::now()));
         } else {
@@ -168,7 +174,10 @@ impl ManageIPC for App {
     fn error(&mut self, text: String) -> Result<(), Box<dyn Error>> {
         self.notification = Some((text, Instant::now()));
         if matches!(self.active_screen, Screen::LoadingScreen { .. }) {
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                mode: Mode::Normal,
+                tab: Tab::Contact,
+            };
         }
         Ok(())
     }
@@ -192,7 +201,10 @@ impl ManageIPC for App {
                 ..
             }
         ) {
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                mode: Mode::Normal,
+                tab: Tab::Contact,
+            };
         }
         Ok(())
     }
@@ -269,7 +281,10 @@ impl ManageIPC for App {
             if let Screen::InputScreen { ref mode, .. } = self.active_screen
                 && matches!(mode, InputMode::RenamePeer)
             {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    mode: Mode::Normal,
+                    tab: Tab::Contact,
+                };
             }
         }
         Ok(())
@@ -285,7 +300,10 @@ impl ManageIPC for App {
         if let Screen::ConfirmScreen { ref mode, .. } = self.active_screen
             && matches!(mode, ConfirmMode::DeletePeer)
         {
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                mode: Mode::Normal,
+                tab: Tab::Contact,
+            };
         }
         Ok(())
     }

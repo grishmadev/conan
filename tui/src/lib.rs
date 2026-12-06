@@ -42,9 +42,9 @@ use crate::{
 
 pub struct App {
     /// Current Tab
-    pub tab: Tab,
+    // pub tab: Tab,
     /// Current mode [`Mode`]
-    pub mode: Mode,
+    // pub mode: Mode,
     /// Notification Feature for alerts and errors
     pub notification: Option<(String, Instant)>,
     /// Stream for Daemon to Client
@@ -107,8 +107,6 @@ impl App {
         };
         let (sender, receiver) = tokio::sync::broadcast::channel::<IPCCmd>(100);
         Ok(Self {
-            tab: Tab::None,
-            mode: Mode::Normal,
             notification: None,
             stream,
             contacts: vec![],
@@ -117,7 +115,10 @@ impl App {
             chats: vec![],
             chat_buf: String::new(),
             chat_scroll: 0,
-            active_screen: Screen::None,
+            active_screen: Screen::None {
+                tab: Tab::None,
+                mode: Mode::Normal,
+            },
             running: true,
             sender,
             receiver,
@@ -189,6 +190,9 @@ impl App {
         } else {
             String::new()
         };
+        let Screen::None { tab, .. } = &self.active_screen else {
+            return;
+        };
         let main_block = Block::new()
             .title_top(
                 Line::from(format!(" Conan - {userid} ")).alignment(HorizontalAlignment::Center),
@@ -235,7 +239,7 @@ impl App {
             }
         }
         match self.active_screen {
-            Screen::None => {}
+            Screen::None { .. } => {}
             Screen::InputScreen {
                 ref input,
                 ref cursor_pos,

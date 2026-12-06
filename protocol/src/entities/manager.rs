@@ -1,10 +1,14 @@
 use crate::{
-    comm::enums::{
-        error::ConanError,
-        internal::Internal,
-        ipccmd::IPCCmd,
-        ipcres::IPCRes,
-        msg::{Msg, SlaveCmd},
+    comm::{
+        enums::{
+            custom_message::CustomMsg,
+            error::ConanError,
+            internal::Internal,
+            ipccmd::IPCCmd,
+            ipcres::IPCRes,
+            msg::{Msg, SlaveCmd},
+        },
+        to_bytes,
     },
     config::ConanConfig,
     constants::{BOUNDED_CHANNEL_SIZE, CONSISTENT_CONNECTION_LIMIT},
@@ -37,6 +41,7 @@ use safelog::DisplayRedacted;
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -45,7 +50,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 use tor_cell::relaycell::msg::Connected;
-use tor_hsservice::{HsNickname, OnionServiceConfig, RendRequest, RunningOnionService};
+use tor_hsservice::{HsId, HsNickname, OnionServiceConfig, RendRequest, RunningOnionService};
 use tor_llcrypto::pk::ed25519::ExpandedKeypair;
 
 pub struct Manager {
@@ -474,23 +479,6 @@ impl Manager {
                     Log::debug("attempted to join.");
                 }
             }
-            // let residual_members: Vec<_> = db_members
-            //     .iter()
-            //     .filter(|f| !mtc.contains(&f.0.id))
-            //     .collect();
-
-            // for (m, _) in residual_members {
-            //     let group_id = group_id.clone();
-            //     let peers = peers.write().unwrap();
-            //     if let Some(target) = peers.get(&m.id) {
-            //         Log::debug("Sending initiate group command");
-            //         target
-            //             .command_sender
-            //             .send(SlaveCmd::Msg(Msg::InitiateGroup(group_id)))
-            //             .unwrap();
-            //     }
-            //     Log::debug("attempted to join.");
-            // }
 
             if let Err(e) = msg_sender.send(IPCRes::GroupConnected(
                 format!("Connected to {}", dbgroup.name).to_string(),
@@ -553,15 +541,22 @@ impl Manager {
         Ok(())
     }
 
-    /// Sends a text message to chosen group
-    /// # Errors
-    pub fn send_text(&self, grp: &mut MlsGroup, text: &str) -> Result<(), Box<dyn Error>> {
+    fn send_custom(&self, grp: &mut MlsGroup, cmsg: CustomMsg) -> Result<(), Box<dyn Error>> {
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
-        let msg = grp.create_message(&self.provider, &signer, text.as_bytes())?;
+        let msg = grp.create_message(&self.provider, &signer, &to_bytes(cmsg)?)?;
         let msg_des = msg.tls_serialize_detached()?;
         let group_id = grp.group_id().to_vec();
         let msg = Msg::GroupAction(group_id.clone(), msg_des);
         self.send_msg(grp, &msg)?;
+        Ok(())
+    }
+
+    /// Sends a text message to chosen group
+    /// # Errors
+    pub fn send_text(&self, grp: &mut MlsGroup, text: &str) -> Result<(), Box<dyn Error>> {
+        let text_wrapper = CustomMsg::Text(String::from(text));
+        self.send_custom(grp, text_wrapper)?;
+        let group_id = grp.group_id().to_vec();
         let dbgrp = self.dbconn.get_group_by_group_id(&group_id)?;
         let chat = GroupChat {
             id: 0,
@@ -590,6 +585,14 @@ impl Manager {
             .dbconn
             .get_group_by_group_id(&grp.group_id().to_vec())?;
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
+        // sending remove from group
+        self.send_custom(
+            grp,
+            CustomMsg::RemoveFromGroup(
+                grp.group_id().to_vec(),
+                *HsId::from_str(&peer.address)?.as_ref(),
+            ),
+        )?;
         let commit = grp.remove_member(&peer, &self.provider, &signer)?;
         self.send_commit(grp, &commit)?;
         self.dbconn.remove_member(peer.id, dbgrp.id)?;

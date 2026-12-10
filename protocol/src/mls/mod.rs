@@ -1,16 +1,18 @@
 use crate::comm::enums::error::ConanError;
-use crate::constants::MLS_ADMIN_ID;
+use crate::comm::notification::ConanNotif;
+use crate::config::parse_config;
+use crate::constants::{ADDRESS_LENGTH, MLS_ADMIN_ID};
 use crate::extras::mls_provider::ConanMlsProvider;
-use crate::{
-    comm::{from_bytes, to_bytes},
-    config::parse_config,
-};
 use conan_extras::codec::JsonCodec;
+use conan_extras::logs::Log;
 use conandatabase::ConnectionClone;
 use conandatabase::entities::peer::Peer;
 use conandatabase::{FromConnection, rusqlite::Connection};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use openmls::prelude::{Credential, Extension, Extensions, MlsMessageOut, UnknownExtension};
+use openmls::extensions::{ExtensionType, RequiredCapabilitiesExtension};
+use openmls::prelude::{
+    Capabilities, Credential, Extension, Extensions, MlsMessageOut, UnknownExtension,
+};
 use openmls::{
     group::{MlsGroup, MlsGroupCreateConfigBuilder, MlsGroupJoinConfig, StagedWelcome},
     prelude::{
@@ -20,8 +22,10 @@ use openmls::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_sqlite_storage::SqliteStorageProvider;
+use safelog::DisplayRedacted;
 use std::error::Error;
 use thiserror::Error;
+use tor_hsservice::HsId;
 use tor_llcrypto::pk::ed25519::ExpandedKeypair;
 
 pub trait ConanGroup {
@@ -32,7 +36,10 @@ pub trait ConanGroup {
     ) -> (SignatureKeyPair, SigningKey, VerifyingKey);
     /// Builds `MlsGroup`
     /// # Errors
-    fn build(expanded_key: &ExpandedKeypair, self_link: &str) -> Result<MlsGroup, Box<dyn Error>>;
+    fn build(
+        expanded_key: &ExpandedKeypair,
+        self_link: &[u8; 32],
+    ) -> Result<MlsGroup, Box<dyn Error>>;
     /// Promote a member to admin and return a Commit
     /// # Errors
     fn promote_to_admin(
@@ -68,10 +75,10 @@ pub trait ConanGroup {
     ) -> Result<MlsMessageOut, Box<dyn Error>>;
     /// List Admins of this group
     /// # Errors
-    fn admins(&self) -> Result<Vec<String>, ConanGroupError>;
+    fn admins(&self) -> Result<Vec<[u8; 32]>, ConanGroupError>;
     /// Returns whether a peer is admin or not
     /// # Errors
-    fn is_admin(&self, address: &str) -> Result<bool, ConanGroupError>;
+    fn is_admin(&self, address: &[u8; 32]) -> Result<bool, ConanGroupError>;
     /// Returns whether self is admin or not
     /// # Errors
     fn am_i_admin(&self) -> Result<(), ConanGroupError>;
@@ -80,7 +87,7 @@ pub trait ConanGroup {
     fn key_package_bundle(
         signer: &SignatureKeyPair,
         provider: &ConanMlsProvider,
-        self_link: &str,
+        self_link: &[u8; 32],
     ) -> Result<KeyPackageBundle, KeyPackageNewError>;
     /// Joins group from provided Welcome
     /// # Errors
@@ -90,7 +97,7 @@ pub trait ConanGroup {
     ) -> Result<MlsGroup, Box<dyn Error>>;
     /// Gets the list of members of a group in Vector of onion link
     /// # Errors
-    fn get_members(&self) -> Result<Vec<String>, Box<dyn Error>>;
+    fn get_members(&self) -> Result<Vec<[u8; 32]>, Box<dyn Error>>;
 }
 
 impl ConanGroup for MlsGroup {
@@ -113,7 +120,7 @@ impl ConanGroup for MlsGroup {
 
     /// Builds `GroupInfo`
     /// # Errors
-    fn build(expanded_key: &ExpandedKeypair, self_link: &str) -> Result<Self, Box<dyn Error>> {
+    fn build(expanded_key: &ExpandedKeypair, self_link: &[u8; 32]) -> Result<Self, Box<dyn Error>> {
         let config = parse_config()?;
         let connection = Connection::open(&config.db_path)?;
         let openmls_store = connection.openmls();
@@ -122,26 +129,34 @@ impl ConanGroup for MlsGroup {
         let (signer, _, _) = Self::signer_from_expanded_key(expanded_key);
         signer.store(&openmls_store)?;
 
-        let id_bytes = to_bytes(self_link)?;
         let credential_with_key = CredentialWithKey {
-            credential: BasicCredential::new(id_bytes).into(),
+            credential: BasicCredential::new(self_link.into()).into(),
             signature_key: signer.public().into(),
         };
 
-        let admins = vec![self_link.to_string()];
-        let admins_ser = to_bytes(&admins)?;
+        let admins = vec![*self_link];
+        let mut admins_ser = vec![];
+        // concatenates the admins together
+        for admin in admins {
+            admins_ser.extend_from_slice(&admin);
+        }
+        let required_extensions = &[ExtensionType::Unknown(MLS_ADMIN_ID)];
+        let capabilities = Capabilities::new(None, None, Some(required_extensions), None, None);
         let mut extensions = Extensions::empty();
         extensions.add(Extension::Unknown(
             MLS_ADMIN_ID,
             UnknownExtension(admins_ser),
         ))?;
+        extensions.add(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(required_extensions, &[], &[]),
+        ))?;
         let grp_config = MlsGroupCreateConfigBuilder::default()
             .use_ratchet_tree_extension(true)
             .with_group_context_extensions(extensions)
+            .capabilities(capabilities)
             .build();
 
         let group = MlsGroup::new(&provider, &signer, &grp_config, credential_with_key)?;
-
         Ok(group)
     }
 
@@ -154,13 +169,21 @@ impl ConanGroup for MlsGroup {
         // NOTE: Now, don't be a smart ass and edit this line to bypass admin privilege
         // Every Commit is verified by every member
         // And they WILL find out if you pass an illegal action in the group
-        self.am_i_admin()?;
         let mut admins = self.admins()?;
-        admins.push(peer.address.clone());
+        self.am_i_admin()?;
+        admins.push(peer.address);
+        let mut ser_admins = vec![];
+        for admin in admins {
+            ser_admins.extend_from_slice(&admin);
+        }
+        let required_extensions = &[ExtensionType::Unknown(MLS_ADMIN_ID)];
         let mut extensions = Extensions::empty();
         extensions.add(Extension::Unknown(
             MLS_ADMIN_ID,
-            UnknownExtension(to_bytes(admins)?),
+            UnknownExtension(ser_admins),
+        ))?;
+        extensions.add(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(required_extensions, &[], &[]),
         ))?;
         let (commit, _, _) = self.update_group_context_extensions(provider, extensions, signer)?;
         Ok(commit)
@@ -175,10 +198,18 @@ impl ConanGroup for MlsGroup {
         self.am_i_admin()?;
         let mut admins = self.admins()?;
         admins.retain(|x| x != &peer.address);
+        let mut ser_admins = vec![];
+        for admin in admins {
+            ser_admins.extend_from_slice(&admin);
+        }
+        let required_extensions = &[ExtensionType::Unknown(MLS_ADMIN_ID)];
         let mut extensions = Extensions::empty();
         extensions.add(Extension::Unknown(
             MLS_ADMIN_ID,
-            UnknownExtension(to_bytes(admins)?),
+            UnknownExtension(ser_admins),
+        ))?;
+        extensions.add(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(required_extensions, &[], &[]),
         ))?;
         let (commit, _, _) = self.update_group_context_extensions(provider, extensions, signer)?;
         Ok(commit)
@@ -203,29 +234,42 @@ impl ConanGroup for MlsGroup {
         signer: &SignatureKeyPair,
     ) -> Result<MlsMessageOut, Box<dyn Error>> {
         self.am_i_admin()?;
-        let id_bytes = to_bytes(peer.address.clone())?;
         let leaf_idx = self
-            .member_leaf_index(&BasicCredential::new(id_bytes).into())
-            .ok_or(ConanError::NotFound)?;
+            .member_leaf_index(&BasicCredential::new(peer.address.to_vec()).into())
+            .ok_or(ConanError::NotFound("Leaf".into()))?;
         let leaf_idx_slice = std::slice::from_ref(&leaf_idx);
         let (commit, _, _) = self.remove_members(provider, signer, leaf_idx_slice)?;
         self.merge_pending_commit(provider)?;
         Ok(commit)
     }
 
-    fn admins(&self) -> Result<Vec<String>, ConanGroupError> {
-        let Some(UnknownExtension(data)) = self.extensions().unknown(MLS_ADMIN_ID) else {
+    fn admins(&self) -> Result<Vec<[u8; 32]>, ConanGroupError> {
+        let Some(UnknownExtension(admins)) = self.extensions().unknown(MLS_ADMIN_ID) else {
             return Err(ConanGroupError::AdminsNotFound);
         };
-        let Ok(data_des) = serde_json::from_slice::<Vec<String>>(data) else {
-            return Err(ConanGroupError::Extraction);
-        };
-        Ok(data_des)
+        if admins.len() % ADDRESS_LENGTH != 0 {
+            return Err(ConanGroupError::Other("Corrupt data".to_string()));
+        }
+        let des_admins: Vec<[u8; 32]> = admins
+            .as_chunks::<ADDRESS_LENGTH>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let mut addr = [0u8; 32];
+                addr.copy_from_slice(chunk);
+                addr
+            })
+            .collect();
+        Ok(des_admins)
     }
 
-    fn is_admin(&self, addr: &str) -> Result<bool, ConanGroupError> {
+    fn is_admin(&self, addr: &[u8; 32]) -> Result<bool, ConanGroupError> {
         let admins = self.admins()?;
-        if !admins.contains(&addr.into()) {
+        Log::debug(&format!("is_admin: {admins:?}"));
+        if admins.is_empty() {
+            return Ok(true);
+        }
+        if !admins.contains(addr) {
             return Ok(false);
         }
         Ok(true)
@@ -235,9 +279,9 @@ impl ConanGroup for MlsGroup {
         let d = self
             .member_at(self.own_leaf_index())
             .ok_or(ConanGroupError::NotFound)?;
-        let cred = d.credential.serialized_content();
-        let addr = from_bytes::<String>(cred).unwrap();
+        let addr: [u8; 32] = d.credential.serialized_content().try_into().unwrap();
         if !self.is_admin(&addr)? {
+            _ = ConanNotif::Sys("You are not Admin".to_string()).notify();
             return Err(ConanGroupError::NotAdmin);
         }
         Ok(())
@@ -246,16 +290,23 @@ impl ConanGroup for MlsGroup {
     fn key_package_bundle(
         signer: &SignatureKeyPair,
         provider: &ConanMlsProvider,
-        self_link: &str,
+        self_link: &[u8; 32],
     ) -> Result<KeyPackageBundle, KeyPackageNewError> {
         let cipher = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-        let id_bytes = to_bytes(self_link).unwrap();
         let credential_with_key = CredentialWithKey {
-            credential: BasicCredential::new(id_bytes).into(),
+            credential: BasicCredential::new(self_link.into()).into(),
             signature_key: signer.public().into(),
         };
-
-        KeyPackage::builder().build(cipher, provider, signer, credential_with_key)
+        let capabilities = Capabilities::new(
+            None,
+            None,
+            Some(&[ExtensionType::Unknown(MLS_ADMIN_ID)]),
+            None,
+            None,
+        );
+        KeyPackage::builder()
+            .leaf_node_capabilities(capabilities)
+            .build(cipher, provider, signer, credential_with_key)
     }
 
     fn join_group(
@@ -273,12 +324,12 @@ impl ConanGroup for MlsGroup {
         Ok(group)
     }
 
-    fn get_members(&self) -> Result<Vec<String>, Box<dyn Error>> {
+    fn get_members(&self) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
         let mut result = vec![];
         self.members().for_each(|f| {
             let data = f.credential.serialized_content();
-            let onion_str = from_bytes::<String>(data).unwrap();
-            result.push(onion_str);
+            let conversion = data.try_into().unwrap();
+            result.push(conversion);
         });
         Ok(result)
     }
@@ -290,8 +341,9 @@ pub trait Addr {
 
 impl Addr for Credential {
     fn to_addr(&self) -> String {
-        let data = self.serialized_content();
-        from_bytes::<String>(data).unwrap()
+        let data: [u8; 32] = self.serialized_content().try_into().unwrap();
+        let hsid = HsId::from(data);
+        hsid.display_unredacted().to_string()
     }
 }
 

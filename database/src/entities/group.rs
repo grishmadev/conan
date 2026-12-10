@@ -25,22 +25,22 @@ impl DBGroup {
 }
 
 pub trait ConnectionGroup {
-    /// List all groups
+    /// Lists all groups from local database
     /// # Errors
     fn list_groups(&self) -> Result<Vec<DBGroup>, rusqlite::Error>;
-    /// Insert a group
+    /// Inserts a new group and adds self as a member
     /// # Errors
     fn insert_group(&self, group: DBGroup) -> Result<DBGroup, rusqlite::Error>;
-    /// Delete a group
+    /// Deletes a group by id
     /// # Errors
     fn delete_group(&self, group_id: u16) -> Result<(), rusqlite::Error>;
-    /// Rename a group
+    /// Renames a group by id
     /// # Errors
     fn rename_group(&self, group_id: u16, name: &str) -> Result<DBGroup, rusqlite::Error>;
-    /// Get group from its `group_id`
+    /// Retrieves a group by its MLS group id
     /// # Errors
     fn get_group_by_group_id(&self, group_id: &[u8]) -> Result<DBGroup, rusqlite::Error>;
-    /// Get a from its index
+    /// Retrieves a group by its local database id
     /// # Errors
     fn get_group_by_idx(&self, idx: u16) -> Result<DBGroup, rusqlite::Error>;
 }
@@ -50,18 +50,13 @@ impl ConnectionGroup for Connection {
         let mut stmt = self.prepare("SELECT * FROM my_group")?;
         let rows = stmt.query_map([], |r| {
             Ok(DBGroup {
-                id: r.get(0)?,
-                group_id: r.get(1)?,
-                name: r.get(2)?,
+                id: r.get("id")?,
+                group_id: r.get("group_id")?,
+                name: r.get("name")?,
                 connected: false,
             })
         })?;
-        let mut result = vec![];
-        for r in rows {
-            let r = r?;
-            result.push(r);
-        }
-        Ok(result)
+        rows.collect()
     }
 
     fn insert_group(&self, group: DBGroup) -> Result<DBGroup, rusqlite::Error> {

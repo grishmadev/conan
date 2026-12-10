@@ -1,6 +1,7 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-
 use crate::functions::{ConfirmMode, InputMode, LoadingMode};
+use conandatabase::entities::peer::Peer;
+use conanprotocol::comm::enums::group_actions::GroupOptions;
+use crossterm::event::KeyEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -26,6 +27,7 @@ pub enum TuiCommand {
 pub enum PaletteCommand {
     AddToGroup(String),
     NewGroup(Option<String>),
+    Connections,
 }
 
 impl PaletteCommand {
@@ -46,8 +48,9 @@ impl PaletteCommand {
                 };
                 PaletteCommand::AddToGroup(name.to_string())
             }
+            "conns" => PaletteCommand::Connections,
             _ => {
-                return Err("No such Enum".into());
+                return Err("No such Command".into());
             }
         };
         Ok(val)
@@ -77,26 +80,27 @@ pub enum Screen {
         cursor_pos: usize,
         options: Vec<String>,
     },
-    None,
-}
-
-#[must_use]
-pub fn get_key_event(cmd: TuiCommand) -> KeyEvent {
-    match cmd {
-        TuiCommand::Quit => KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-        TuiCommand::Other(event) => event,
-    }
-}
-
-#[must_use]
-pub fn get_key(cmd: TuiCommand) -> Event {
-    Event::Key(get_key_event(cmd))
-}
-
-#[must_use]
-pub fn get_tuicmd(key: KeyEvent) -> TuiCommand {
-    match key.code {
-        KeyCode::Char('q') => TuiCommand::Quit,
-        _ => TuiCommand::Other(key),
-    }
+    /// Group Description Screen
+    GroupDescription {
+        /// Index of the targetted group
+        group_idx: u16,
+        /// Index of selected member
+        selected_member: Option<u16>,
+        /// List of members
+        members: Vec<(Peer, bool)>,
+        /// Index of selected option
+        selected_option: Option<u16>,
+        /// List of the Group Options
+        options: Vec<GroupOptions>,
+    },
+    /// Shows all the connections in the entire app
+    /// NOTE: Pending Completion
+    ConnectionScreen { peers: Vec<Peer> },
+    /// None Screen when nothing is shown
+    None {
+        /// Current mode for using keys
+        mode: Mode,
+        /// Currently active tab between sections
+        tab: Tab,
+    },
 }

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use conandatabase::entities::tuichat::TuiChat;
-use conanprotocol::comm::enums::ipccmd::IPCCmd;
+use conanprotocol::comm::enums::{group_actions::GroupOptions, ipccmd::IPCCmd};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
@@ -32,14 +32,18 @@ pub trait Keys {
     /// # Errors
     fn handle_confirm_screen(&mut self, key: KeyEvent)
     -> impl Future<Output = std::io::Result<()>>;
-    /// Handles Keys for [`Screen::CommandPallete`]
+    /// Handles Keys for [`Screen::CommandPalette`]
     ///
     /// # Errors
     fn handle_command_palette(
         &mut self,
         key: KeyEvent,
     ) -> impl Future<Output = std::io::Result<()>>;
-    /// Toggles tab when called
+    /// Handles Keys for [`Screen::GroupDescription`]
+    ///
+    /// # Errors
+    fn handle_grpdsc_screen(&mut self, key: KeyEvent) -> std::io::Result<()>;
+    /// Toggle between contacts and chats
     fn toggle_tab(&mut self);
     /// Triggers next idx when called
     fn next_idx(&mut self);
@@ -52,16 +56,19 @@ impl Keys for App {
         if event::poll(Duration::from_millis(10))?
             && let Event::Key(key) = event::read()?
         {
-            if key.code == KeyCode::Char('c')
-                && key
-                    .modifiers
-                    .contains(crossterm::event::KeyModifiers::CONTROL)
-            {
-                self.running = false;
-                return Ok(());
+            match (key.modifiers, key.code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
+                    self.running = false;
+                    return Ok(());
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('l')) => {
+                    self.active_screen = Screen::ConnectionScreen { peers: vec![] };
+                    return Ok(());
+                }
+                _ => {}
             }
             match self.active_screen {
-                Screen::None => {
+                Screen::None { .. } => {
                     self.handle_none_screen(key).await?;
                 }
                 Screen::InputScreen { .. } => {
@@ -76,6 +83,12 @@ impl Keys for App {
                 Screen::CommandPalette { .. } => {
                     self.handle_command_palette(key).await?;
                 }
+                Screen::GroupDescription { .. } => {
+                    self.handle_grpdsc_screen(key)?;
+                }
+                Screen::ConnectionScreen { .. } => {
+                    todo!()
+                }
             }
         }
         Ok(())
@@ -83,18 +96,22 @@ impl Keys for App {
 
     #[allow(clippy::too_many_lines)]
     async fn handle_none_screen(&mut self, key: KeyEvent) -> std::io::Result<()> {
+        let current_contact = self.current_contact();
+        let Screen::None { mode, tab } = &mut self.active_screen else {
+            return Ok(());
+        };
         match key.code {
             KeyCode::Tab => {
                 self.toggle_tab();
             }
-            KeyCode::Char(ch) if matches!(self.mode, Mode::Insert { .. }) => {
-                if let Mode::Insert { ref mut cursor_pos } = self.mode {
+            KeyCode::Char(ch) if matches!(mode, Mode::Insert { .. }) => {
+                if let Mode::Insert { cursor_pos } = mode {
                     self.chat_buf.insert(*cursor_pos, ch);
                     *cursor_pos += 1;
                 }
             }
-            KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
-                if self.active_screen == Screen::None {
+            KeyCode::Char(':') => {
+                if matches!(self.active_screen, Screen::None { .. }) {
                     self.active_screen = Screen::CommandPalette {
                         options: vec![],
                         text: String::new(),
@@ -102,9 +119,21 @@ impl Keys for App {
                     };
                 }
             }
+            #[allow(clippy::cast_possible_truncation)]
+            KeyCode::Char(' ') if matches!(tab, Tab::Contact) => {
+                let (false, Some(idx)) = self.current_contact() else {
+                    return Ok(());
+                };
+                self.active_screen = Screen::GroupDescription {
+                    group_idx: idx as u16,
+                    selected_member: None,
+                    members: vec![],
+                    selected_option: None,
+                    options: GroupOptions::iterator(),
+                };
+            }
             KeyCode::Char('D' | 'd')
-                if matches!(self.tab, Tab::Contact)
-                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+                if matches!(tab, Tab::Contact) && key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
                 let (is_peer, idx) = self.current_contact();
                 let Some(idx) = idx else {
@@ -118,7 +147,7 @@ impl Keys for App {
                     self.notification = Some(("Peer is not connected".into(), Instant::now()));
                     return Ok(());
                 }
-                if self.active_screen == Screen::None {
+                if matches!(self.active_screen, Screen::None { .. }) {
                     self.active_screen = Screen::ConfirmScreen {
                         prompt: "Are you sure you want to disconnect?".into(),
                         yes_selected: false,
@@ -126,7 +155,7 @@ impl Keys for App {
                     };
                 }
             }
-            KeyCode::Char('d') if matches!(self.tab, Tab::Contact) => {
+            KeyCode::Char('d') if matches!(tab, Tab::Contact) => {
                 let (is_peer, idx) = self.current_contact();
                 let Some(idx) = idx else {
                     return Ok(());
@@ -146,7 +175,7 @@ impl Keys for App {
                     mode: ConfirmMode::DeletePeer,
                 };
             }
-            KeyCode::Char('r') if matches!(self.tab, Tab::Contact) => {
+            KeyCode::Char('r') if matches!(tab, Tab::Contact) => {
                 let (is_peer, Some(idx)) = self.current_contact() else {
                     return Ok(());
                 };
@@ -185,11 +214,11 @@ impl Keys for App {
                     mode: InputMode::NewPeer,
                 }
             }
-            KeyCode::Char('j') if self.tab == Tab::Contact => {
+            KeyCode::Char('j') if *tab == Tab::Contact => {
                 self.next_idx();
             }
 
-            KeyCode::Char('k') if self.tab == Tab::Contact => {
+            KeyCode::Char('k') if *tab == Tab::Contact => {
                 self.prev_idx();
             }
             KeyCode::Char('q') => {
@@ -200,7 +229,7 @@ impl Keys for App {
                 };
             }
             KeyCode::Backspace => {
-                if let Mode::Insert { ref mut cursor_pos } = self.mode
+                if let Mode::Insert { cursor_pos } = mode
                     && *cursor_pos > 0
                 {
                     *cursor_pos -= 1;
@@ -208,17 +237,17 @@ impl Keys for App {
                 }
             }
             KeyCode::Delete => {
-                if let Mode::Insert { ref cursor_pos } = self.mode
+                if let Mode::Insert { cursor_pos } = mode
                     && (0..self.chat_buf.len()).contains(cursor_pos)
                 {
                     self.chat_buf.remove(*cursor_pos);
                 }
             }
             KeyCode::Enter => {
-                let (is_peer, Some(idx)) = self.current_contact() else {
+                let (is_peer, Some(idx)) = current_contact else {
                     return Ok(());
                 };
-                match self.tab {
+                match tab {
                     Tab::Contact => {
                         if is_peer {
                             // Connecting to a peer
@@ -287,7 +316,9 @@ impl Keys for App {
                         let chat = TuiChat::build(&text, "Me");
                         self.chats.push(chat);
                         self.chat_buf = String::new();
-                        if let Mode::Insert { ref mut cursor_pos } = self.mode {
+                        if let Screen::None { mode, .. } = &mut self.active_screen
+                            && let Mode::Insert { cursor_pos } = mode
+                        {
                             *cursor_pos = 0;
                         }
                     }
@@ -295,14 +326,14 @@ impl Keys for App {
                 }
             }
             KeyCode::Left => {
-                if let Mode::Insert { ref mut cursor_pos } = self.mode
+                if let Mode::Insert { cursor_pos } = mode
                     && *cursor_pos > 0
                 {
                     *cursor_pos -= 1;
                 }
             }
             KeyCode::Right => {
-                if let Mode::Insert { ref mut cursor_pos } = self.mode
+                if let Mode::Insert { cursor_pos } = mode
                     && self.chat_buf.len() > *cursor_pos
                 {
                     *cursor_pos += 1;
@@ -310,12 +341,12 @@ impl Keys for App {
             }
             KeyCode::Esc => {
                 // Return to contact list from chat
-                if self.tab == Tab::Chat {
-                    self.tab = Tab::Contact;
-                    self.mode = Mode::Normal;
+                if *tab == Tab::Chat {
+                    *tab = Tab::Contact;
+                    *mode = Mode::Normal;
                 }
             }
-            KeyCode::Down => match self.tab {
+            KeyCode::Down => match tab {
                 Tab::Contact => {
                     self.next_idx();
                 }
@@ -324,7 +355,7 @@ impl Keys for App {
                 }
                 _ => unimplemented!(),
             },
-            KeyCode::Up => match self.tab {
+            KeyCode::Up => match tab {
                 Tab::Contact => {
                     self.prev_idx();
                 }
@@ -389,11 +420,14 @@ impl Keys for App {
                     #[allow(clippy::cast_possible_truncation)]
                     let msg = IPCCmd::RenamePeer(peer.id, input.clone());
                     self.send(msg).await?;
-                    self.active_screen = Screen::None;
+                    self.active_screen = Screen::None {
+                        tab: Tab::Contact,
+                        mode: Mode::Normal,
+                    };
                 }
                 InputMode::RenameGroup => {
                     let Some(idx) = self.contact_idx.selected() else {
-                        self.notification = Some(("nothing selected".to_string(), Instant::now()));
+                        self.notification = Some(("Nothing selected".to_string(), Instant::now()));
                         return Ok(());
                     };
                     let new_idx = idx - self.contacts.len() - 1;
@@ -408,11 +442,17 @@ impl Keys for App {
                     #[allow(clippy::cast_possible_truncation)]
                     let msg = IPCCmd::RenameGroup(group.id, input.clone());
                     self.send(msg).await?;
-                    self.active_screen = Screen::None;
+                    self.active_screen = Screen::None {
+                        tab: Tab::Contact,
+                        mode: Mode::Normal,
+                    };
                 }
             },
             KeyCode::Esc => {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    tab: Tab::Contact,
+                    mode: Mode::Normal,
+                };
             }
             _ => {}
         }
@@ -428,7 +468,10 @@ impl Keys for App {
         };
         if key.code == KeyCode::Esc {
             self.notification = Some((loading_text.into(), Instant::now()));
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                tab: Tab::Contact,
+                mode: Mode::Normal,
+            };
         }
         Ok(())
     }
@@ -444,7 +487,10 @@ impl Keys for App {
         };
         match key.code {
             KeyCode::Esc => {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    tab: Tab::Contact,
+                    mode: Mode::Normal,
+                };
             }
             KeyCode::Left | KeyCode::Right => {
                 *yes_selected = !*yes_selected;
@@ -488,7 +534,10 @@ impl Keys for App {
                         }
                     }
                 }
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    tab: Tab::Contact,
+                    mode: Mode::Normal,
+                };
             }
             _ => {}
         }
@@ -534,7 +583,10 @@ impl Keys for App {
                 }
             }
             KeyCode::Esc => {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    tab: Tab::Contact,
+                    mode: Mode::Normal,
+                };
             }
             KeyCode::Enter => match PaletteCommand::try_from(text) {
                 Ok(cmd) => {
@@ -557,8 +609,15 @@ impl Keys for App {
                             };
                             self.send(IPCCmd::AddToGroup(curgrp.id, curcon.id)).await?;
                         }
+                        PaletteCommand::Connections => {
+                            self.active_screen = Screen::ConnectionScreen { peers: vec![] };
+                            return Ok(());
+                        }
                     }
-                    self.active_screen = Screen::None;
+                    self.active_screen = Screen::None {
+                        tab: Tab::Contact,
+                        mode: Mode::Normal,
+                    };
                 }
                 Err(_) => {
                     self.notification = Some(("Invalid Command".to_string(), Instant::now()));
@@ -569,17 +628,154 @@ impl Keys for App {
         Ok(())
     }
 
+    // Adding a small exception because this is more organized
+    #[allow(clippy::too_many_lines)]
+    fn handle_grpdsc_screen(&mut self, key: KeyEvent) -> std::io::Result<()> {
+        let Screen::GroupDescription {
+            ref mut selected_option,
+            ref mut selected_member,
+            ref mut group_idx,
+            ref members,
+            ref options,
+        } = self.active_screen
+        else {
+            return Ok(());
+        };
+        let member_count = members.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char(' ') => {
+                if selected_option.is_some() {
+                    *selected_option = None;
+                } else {
+                    self.active_screen = Screen::None {
+                        tab: Tab::Contact,
+                        mode: Mode::Normal,
+                    };
+                }
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(selected_option) = selected_option {
+                    *selected_option = if *selected_option + 1 < options.len() as u16 {
+                        *selected_option + 1
+                    } else {
+                        0
+                    };
+                } else {
+                    if members.is_empty() {
+                        return Ok(());
+                    }
+                    let Some(selected_member) = selected_member else {
+                        *selected_member = Some(0);
+                        return Ok(());
+                    };
+                    *selected_member = if *selected_member + 1 < member_count as u16 {
+                        *selected_member + 1
+                    } else {
+                        0
+                    };
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up =>
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                if let Some(selected_option) = selected_option {
+                    *selected_option = if *selected_option == 0 {
+                        options.len() as u16 - 1
+                    } else {
+                        *selected_option - 1
+                    };
+                } else {
+                    if members.is_empty() {
+                        return Ok(());
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let Some(selected_member) = selected_member else {
+                        *selected_member = Some(members.len() as u16 - 1);
+                        return Ok(());
+                    };
+                    *selected_member = if *selected_member == 0 {
+                        members.len() as u16 - 1
+                    } else {
+                        *selected_member - 1
+                    };
+                }
+            }
+            KeyCode::Enter => {
+                // options are open
+                if let Some(option_idx) = selected_option
+                    && let Some(member_idx) = selected_member
+                {
+                    let option = &options[*option_idx as usize];
+                    match *option {
+                        GroupOptions::PromoteMember => {
+                            let (Some(group), Some(member)) = (
+                                self.groups.get(*group_idx as usize),
+                                self.contacts.get(*member_idx as usize),
+                            ) else {
+                                return Ok(());
+                            };
+                            _ = self.sender.send(IPCCmd::Promote(group.id, member.id));
+                        }
+                        GroupOptions::DemoteMember => {
+                            let (Some(group), Some(member)) = (
+                                self.groups.get(*group_idx as usize),
+                                self.contacts.get(*member_idx as usize),
+                            ) else {
+                                return Ok(());
+                            };
+                            _ = self.sender.send(IPCCmd::Demote(group.id, member.id));
+                        }
+                        GroupOptions::RemoveMember => {
+                            let group_id = if let Some(group) = self.groups.get(*group_idx as usize)
+                            {
+                                group.id
+                            } else {
+                                self.notification =
+                                    Some(("Group not found.".to_string(), Instant::now()));
+                                return Ok(());
+                            };
+                            let peer_id =
+                                if let Some(peer) = self.contacts.get(*member_idx as usize) {
+                                    peer.id
+                                } else {
+                                    self.notification =
+                                        Some(("Peer not found.".to_string(), Instant::now()));
+                                    return Ok(());
+                                };
+                            _ = self.sender.send(IPCCmd::RemoveFromGroup(group_id, peer_id));
+                        }
+                    }
+                    *selected_option = None;
+                } else
+                // members are open
+                if member_count > 0 {
+                    *selected_option = Some(0);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn toggle_tab(&mut self) {
-        match self.tab {
+        let Screen::None {
+            ref mut mode,
+            ref mut tab,
+        } = self.active_screen
+        else {
+            return;
+        };
+        match tab {
             Tab::None | Tab::Contact => {
-                self.tab = Tab::Chat;
-                self.mode = Mode::Insert {
+                *tab = Tab::Chat;
+                *mode = Mode::Insert {
                     cursor_pos: self.chat_buf.len(),
                 };
             }
             Tab::Chat => {
-                self.tab = Tab::Contact;
-                self.mode = Mode::Normal;
+                *tab = Tab::Contact;
+                *mode = Mode::Normal;
             }
         }
     }

@@ -9,7 +9,7 @@ use crate::{
 };
 use crate::{config::parse_config, operations::send};
 use arti_client::DataStream;
-use conan_extras::generate_name;
+use conan_extras::{generate_name, logs::Log};
 use conancrypto::ratchet::RatchetSession;
 use conandatabase::{
     entities::peer::{Peer, PeerData},
@@ -86,12 +86,12 @@ impl Slave {
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("Error writing to socket.\n{e}");
+                        Log::err(&format!("Error writing to socket.\n{e}"));
                         threshold -= 1;
                     }
                 }
                 if threshold != 0 {
-                    eprintln!("Retrying read...");
+                    Log::info("Retrying read...");
                 } else {
                     response_sender
                         .send((id, Internal::RemovePeer(id)))
@@ -104,24 +104,23 @@ impl Slave {
         let ratchet = Arc::clone(self.ratchet_session.as_ref().unwrap());
         tokio::spawn(async move {
             let ratchet = Arc::clone(&ratchet);
-            loop {
-                if let Ok(data) = cmd_rec.recv().await {
-                    let mut cmd = None;
-                    match data {
-                        SlaveCmd::Msg(msg) => {
-                            cmd = Some(msg);
-                        }
-                        SlaveCmd::Shutdown => {
-                            writer.shutdown().await.unwrap();
-                        }
+            while let Ok(data) = cmd_rec.recv().await {
+                let mut cmd = None;
+                match data {
+                    SlaveCmd::Msg(msg) => {
+                        cmd = Some(msg);
                     }
-                    if let Some(cmd) = cmd
-                        && let Err(e) = send(&mut writer, cmd, &ratchet).await
-                    {
-                        println!("{:?}", ConanError::Other(e.to_string()));
+                    SlaveCmd::Shutdown => {
+                        writer.shutdown().await.unwrap();
                     }
                 }
+                if let Some(cmd) = cmd
+                    && let Err(e) = send(&mut writer, cmd, &ratchet).await
+                {
+                    Log::err(&format!("{:?}", ConanError::Other(e.to_string())));
+                }
             }
+            Log::err("Error in receiving further commands. Breaking contact.");
         });
         Ok(())
     }
@@ -155,7 +154,7 @@ impl Slave {
             peer
         } else {
             let name = generate_name(4..10);
-            dbconn.insert_peer(Peer::build(&name, &remote_hsid, true))?
+            dbconn.insert_peer(Peer::build(&name, remote_hsid, true))?
         };
         let name = peer.name;
         self.id = peer.id;

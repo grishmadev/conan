@@ -1,5 +1,6 @@
 use bincode::config as cfg;
-use std::{fs, sync::mpsc};
+use conan_extras::logs::Log;
+use std::{fs, path::Path, sync::mpsc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
@@ -47,20 +48,31 @@ impl Master {
         &mut self,
         config: &ConanConfig,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let sock_path = config.socket_path.clone();
-        let mut sock_dir = sock_path.split('/').collect::<Vec<_>>();
-        sock_dir.pop();
-        _ = fs::create_dir_all(sock_dir.join("/"));
-        if let Err(e) = fs::remove_file(&sock_path) {
-            println!("fs error: {e}");
+        let sock_path = Path::new(&config.socket_path);
+        if let Some(parent_dir) = sock_path.parent()
+            && !parent_dir.as_os_str().is_empty()
+            && !parent_dir.exists()
+        {
+            Log::info("Socket Doesn't exist. Creating one.");
+            if let Err(e) = fs::create_dir_all(parent_dir) {
+                Log::err(&format!("Error creating directory: {e:?}"));
+            }
         }
-        let listener = match UnixListener::bind(&sock_path) {
+
+        if sock_path.exists()
+            && let Err(e) = fs::remove_file(sock_path)
+        {
+            Log::err(&format!("Error removing file: {e:?}"));
+        }
+
+        let listener = match UnixListener::bind(sock_path) {
             Ok(s) => s,
             Err(e) => {
-                println!("Unix Error: {e}");
+                Log::err(&format!("Binding Error: {e}"));
                 return Ok(());
             }
         };
+
         let msg_rec = self.msg_receiver.resubscribe();
         let worker_sen = self.worker_sender.clone();
         tokio::spawn(async move {
@@ -75,7 +87,7 @@ impl Master {
                     loop {
                         match sock_reader.read(&mut buf).await {
                             Ok(0) => {
-                                println!("TUI disconnected. Exiting.");
+                                Log::info("TUI disconnected. Bye Bye.");
                                 std::process::exit(0);
                             }
                             Ok(n) => {
@@ -85,16 +97,18 @@ impl Master {
                                 ) {
                                     Ok((cmd, _)) => cmd,
                                     Err(e) => {
-                                        eprintln!("Error while decoding message: {e}");
+                                        Log::err(&format!("Error while decoding message: {e}"));
                                         continue;
                                     }
                                 };
                                 if let Err(e) = worker_sen.send(cmd) {
-                                    eprintln!("Error while writing to worker channel. {e}");
+                                    Log::err(&format!(
+                                        "Error while writing to worker channel. {e}"
+                                    ));
                                 }
                             }
                             Err(e) => {
-                                eprintln!("Error while reading from IPC Socket...\n{e}");
+                                Log::err(&format!("Error while reading from IPC Socket...\n{e}"));
                             }
                         }
                     }
@@ -110,7 +124,7 @@ impl Master {
                                 _ = sock_writer.flush().await;
                             }
                             Err(e) => {
-                                eprintln!("Error while writing to IPC Socket...\n{e}");
+                                Log::err(&format!("Error while writing to IPC Socket...\n{e}"));
                             }
                         }
                     }

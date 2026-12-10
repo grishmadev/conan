@@ -9,17 +9,18 @@ use std::{
 };
 
 use bincode::config;
-use conandatabase::entities::{group::DBGroup, peer::Peer, tuichat::TuiChat};
+use conandatabase::entities::{group::DBGroup, tuichat::TuiChat};
 use conanprotocol::{
     comm::{
         encode,
         enums::{ipccmd::IPCCmd, ipcres::IPCRes},
     },
     config::ConanConfig,
+    extras::peer_extra::DisplayPeer,
 };
 use ratatui::{
     Frame, Terminal,
-    layout::{Constraint, Direction, HorizontalAlignment, Layout},
+    layout::HorizontalAlignment,
     prelude::CrosstermBackend,
     text::Line,
     widgets::{Block, Borders, ListState, Padding},
@@ -32,9 +33,9 @@ use tokio::{
 
 use crate::{
     components::{
-        command_palette::CommandPalette, confirmation_screen::ConfirmScreen, input::InputScreen,
-        loading_screen::LoadingScreen, main_component::MainComponents, notification::Notification,
-        welcome::WelcomeScreen,
+        command_palette::CommandPalette, confirmation_screen::ConfirmScreen,
+        group_description::GroupDescription, input::InputScreen, loading_screen::LoadingScreen,
+        main_component::MainComponents, notification::Notification, welcome::WelcomeScreen,
     },
     functions::{LoadingMode, keys::Keys, tui_handler::ManageIPC},
     matches::{Mode, Screen, Tab},
@@ -42,9 +43,9 @@ use crate::{
 
 pub struct App {
     /// Current Tab
-    pub tab: Tab,
+    // pub tab: Tab,
     /// Current mode [`Mode`]
-    pub mode: Mode,
+    // pub mode: Mode,
     /// Notification Feature for alerts and errors
     pub notification: Option<(String, Instant)>,
     /// Stream for Daemon to Client
@@ -54,7 +55,7 @@ pub struct App {
     /// Whether app running
     pub running: bool,
     /// List of all the contacts
-    pub contacts: Vec<Peer>,
+    pub contacts: Vec<DisplayPeer>,
     /// List of all the groups
     pub groups: Vec<DBGroup>,
     /// Current contact
@@ -107,8 +108,6 @@ impl App {
         };
         let (sender, receiver) = tokio::sync::broadcast::channel::<IPCCmd>(100);
         Ok(Self {
-            tab: Tab::None,
-            mode: Mode::Normal,
             notification: None,
             stream,
             contacts: vec![],
@@ -117,7 +116,10 @@ impl App {
             chats: vec![],
             chat_buf: String::new(),
             chat_scroll: 0,
-            active_screen: Screen::None,
+            active_screen: Screen::None {
+                tab: Tab::None,
+                mode: Mode::Normal,
+            },
             running: true,
             sender,
             receiver,
@@ -167,7 +169,7 @@ impl App {
             if let Ok(s) = self.receiver.try_recv() {
                 match s {
                     IPCCmd::PingChat => {
-                        self.update_chats().await?;
+                        self.update_state().await?;
                     }
                     cmd => {
                         self.send(cmd).await?;
@@ -199,30 +201,7 @@ impl App {
 
         let inner_block = main_block.inner(area);
 
-        let chunks = Layout::default()
-            .constraints([Constraint::Min(30), Constraint::Percentage(100)])
-            .spacing(1)
-            .margin(1)
-            .direction(Direction::Horizontal)
-            .split(inner_block);
-        let selected = matches!(self.tab, Tab::Contact);
-        self.render_contact_list(f, chunks[0], selected);
-
-        let chat_block = Layout::default()
-            .constraints([Constraint::Percentage(100), Constraint::Min(3)])
-            .direction(Direction::Vertical)
-            .split(chunks[1]);
-
-        // right chunk
-        let selected = matches!(self.tab, Tab::Chat);
-
-        if self.contact_idx.selected().is_some() {
-            self.render_chats(f, selected, chat_block[0]);
-            self.render_chat_bar(f, true, chat_block[1]);
-        } else {
-            self.render_chats(f, selected, chunks[1]);
-        }
-
+        self.render_main_screen(f, inner_block);
         f.render_widget(main_block, area);
     }
 
@@ -235,7 +214,7 @@ impl App {
             }
         }
         match self.active_screen {
-            Screen::None => {}
+            Screen::None { .. } => {}
             Screen::InputScreen {
                 ref input,
                 ref cursor_pos,
@@ -262,6 +241,26 @@ impl App {
                 ..
             } => {
                 self.render_command_palette(f, text, cursor_pos);
+            }
+            Screen::GroupDescription {
+                ref group_idx,
+                ref selected_member,
+                ref members,
+                ref selected_option,
+                ref options,
+            } => {
+                self.render_group_description(
+                    f,
+                    group_idx,
+                    options,
+                    selected_option,
+                    members,
+                    selected_member,
+                );
+            }
+            Screen::ConnectionScreen { .. } => {
+                todo!()
+                // self.render_connection_screen(f);
             }
         }
     }
@@ -310,7 +309,7 @@ impl App {
 
     /// Updates chats on screen by calling database via socket
     /// # Errors
-    pub async fn update_chats(&mut self) -> Result<(), Box<dyn Error>> {
+    pub async fn update_state(&mut self) -> Result<(), Box<dyn Error>> {
         let (is_peer, idx) = self.current_contact();
         // Something is selected
         if let Some(cur_idx) = idx {
@@ -322,7 +321,7 @@ impl App {
                 })
                 .await?;
             } else if let Some(grp) = self.groups.get(cur_idx) {
-                self.send(IPCCmd::GroupChatList {
+                self.send(IPCCmd::GroupInfo {
                     group_idx: grp.id,
                     msg_amount: 50,
                 })
@@ -333,5 +332,62 @@ impl App {
             self.chats.clear();
         }
         Ok(())
+    }
+
+    fn wrap_text(&self, text: &str, max_width: usize) -> Vec<String> {
+        if text.is_empty() {
+            return vec![String::new()];
+        }
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut current_len = 0usize;
+
+        for word in text.split_whitespace() {
+            let word_len = word.chars().count();
+            if current_len == 0 {
+                if word_len <= max_width {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    // Hard-break single tokens longer than max_width
+                    for ch in word.chars() {
+                        if current_len == max_width {
+                            out.push(std::mem::take(&mut current));
+                            current_len = 0;
+                        }
+                        current.push(ch);
+                        current_len += 1;
+                    }
+                }
+            } else if current_len + 1 + word_len <= max_width {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                out.push(std::mem::take(&mut current));
+                current_len = 0;
+                if word_len <= max_width {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    for ch in word.chars() {
+                        if current_len == max_width {
+                            out.push(std::mem::take(&mut current));
+                            current_len = 0;
+                        }
+                        current.push(ch);
+                        current_len += 1;
+                    }
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            out.push(current);
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
     }
 }

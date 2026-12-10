@@ -5,16 +5,5 @@ pub mod entities;
 pub mod extras;
 pub mod mls;
 pub mod operations;
-pub mod requests;
 #[cfg(test)]
 pub mod tests;
-
-#[macro_export]
-macro_rules! debug {
-    ($($arg:tt)*) => {
-        #[cfg(debug_assertions)]
-        {
-            println!("[DEBUG] {}", format_args!($($arg)*));
-        }
-    };
-}

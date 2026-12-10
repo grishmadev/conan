@@ -17,11 +17,11 @@ doctest = false
 conan-extras.workspace = true
 rusqlite.workspace = true
 openmls_sqlite_storage.workspace = true
-openmls_rust_crypto.workspace = true
 serde.workspace = true
 bincode.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+rand.workspace = true
 
 [lints]
 workspace = true

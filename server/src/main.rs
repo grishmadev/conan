@@ -1,4 +1,5 @@
 use conan_chat_server::ServerHandler;
+use conan_extras::logs::Log;
 use conanprotocol::{
     comm::enums::{ipccmd::IPCCmd, ipcres::IPCRes},
     config::parse_config,
@@ -13,15 +14,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config = parse_config()?;
     let (worker_sender, worker_receiver) = std::sync::mpsc::channel::<IPCCmd>();
     let (mut master, msg_sender) = Master::build(None, worker_sender.clone());
-    println!("Starting Master...");
+    Log::info("Starting Master..");
     master.setup_communication(&config)?;
-    let signing_key = signing_key().await?;
+    Log::info("Started Master.\n\rStarting Manager..");
     let manager = Manager::create(msg_sender.clone(), config.clone(), worker_sender).await?;
+    Log::info("Started Manager.");
+    let signing_key = signing_key().await?;
     let mut handler = ServerHandler::setup(manager, signing_key)?;
-    println!("All Set.");
     loop {
         if let Ok(cmd) = worker_receiver.recv() {
-            handler.handle_commands(cmd)?;
+            if let Err(e) = handler.handle_commands(cmd) {
+                Log::err(&format!("Handle Command Error: {e:?}"));
+            }
         } else {
             msg_sender.send(IPCRes::Error(
                 "Could not parse or reply to message.".to_string(),

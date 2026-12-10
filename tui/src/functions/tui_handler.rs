@@ -4,12 +4,15 @@ use std::{
 };
 
 use conandatabase::entities::{group::DBGroup, peer::Peer, tuichat::TuiChat};
-use conanprotocol::comm::enums::{ipccmd::IPCCmd, ipcres::IPCRes};
+use conanprotocol::{
+    comm::enums::{ipccmd::IPCCmd, ipcres::IPCRes},
+    extras::peer_extra::DisplayPeer,
+};
 
 use crate::{
     App,
     functions::{ConfirmMode, InputMode, LoadingMode},
-    matches::Screen,
+    matches::{Mode, Screen, Tab},
 };
 
 pub trait ManageIPC {
@@ -22,8 +25,10 @@ pub trait ManageIPC {
         &mut self,
         response: bool,
     ) -> impl Future<Output = Result<(), Box<dyn Error>>>;
+    ///
     /// # Errors
-    fn added_peer(&mut self, peer: Peer) -> impl Future<Output = Result<(), Box<dyn Error>>>;
+    fn added_peer(&mut self, peer: DisplayPeer)
+    -> impl Future<Output = Result<(), Box<dyn Error>>>;
     /// # Errors
     fn connected(
         &mut self,
@@ -35,7 +40,7 @@ pub trait ManageIPC {
     /// # Errors
     fn notification(&mut self, text: String) -> Result<(), Box<dyn Error>>;
     /// # Errors
-    fn peer_list(&mut self, peers: Vec<Peer>) -> Result<(), Box<dyn Error>>;
+    fn peer_list(&mut self, peers: Vec<DisplayPeer>) -> Result<(), Box<dyn Error>>;
     /// # Errors
     fn group_connected(&mut self, msg: String) -> Result<(), Box<dyn Error>>;
     /// # Errors
@@ -45,10 +50,11 @@ pub trait ManageIPC {
     /// # Errors
     fn chat_list(&mut self, peer_id: u16, chats: Vec<TuiChat>) -> Result<(), Box<dyn Error>>;
     /// # Errors
-    fn group_chat_list(
+    fn group_info(
         &mut self,
         group_idx: u16,
         chats: Vec<TuiChat>,
+        members: Vec<(Peer, bool)>,
     ) -> Result<(), Box<dyn Error>>;
     /// # Errors
     fn renamed_peer(&mut self, idx: u16) -> Result<(), Box<dyn Error>>;
@@ -92,8 +98,12 @@ impl ManageIPC for App {
                 IPCRes::ChatList { peer_id, chats } => {
                     self.chat_list(peer_id, chats)?;
                 }
-                IPCRes::GroupChatList { group_idx, chats } => {
-                    self.group_chat_list(group_idx, chats)?;
+                IPCRes::GroupInfo {
+                    group_idx,
+                    chats,
+                    members,
+                } => {
+                    self.group_info(group_idx, chats, members)?;
                 }
                 IPCRes::RenamedPeer(idx) => {
                     self.renamed_peer(idx)?;
@@ -120,7 +130,10 @@ impl ManageIPC for App {
                     ..
                 }
             ) {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    mode: Mode::Normal,
+                    tab: Tab::Contact,
+                };
             }
         } else {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -129,7 +142,7 @@ impl ManageIPC for App {
         Ok(())
     }
 
-    async fn added_peer(&mut self, peer: Peer) -> Result<(), Box<dyn Error>> {
+    async fn added_peer(&mut self, peer: DisplayPeer) -> Result<(), Box<dyn Error>> {
         self.notification = Some(("Added Peer.".into(), Instant::now()));
         let cmd = IPCCmd::Connect(peer.id);
         self.active_screen = Screen::LoadingScreen {
@@ -150,7 +163,10 @@ impl ManageIPC for App {
                     ..
                 }
             ) {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    mode: Mode::Normal,
+                    tab: Tab::Contact,
+                };
             }
             self.notification = Some(("Connected.".to_string(), Instant::now()));
         } else {
@@ -163,7 +179,10 @@ impl ManageIPC for App {
     fn error(&mut self, text: String) -> Result<(), Box<dyn Error>> {
         self.notification = Some((text, Instant::now()));
         if matches!(self.active_screen, Screen::LoadingScreen { .. }) {
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                mode: Mode::Normal,
+                tab: Tab::Contact,
+            };
         }
         Ok(())
     }
@@ -173,7 +192,7 @@ impl ManageIPC for App {
         Ok(())
     }
 
-    fn peer_list(&mut self, peers: Vec<Peer>) -> Result<(), Box<dyn Error>> {
+    fn peer_list(&mut self, peers: Vec<DisplayPeer>) -> Result<(), Box<dyn Error>> {
         self.contacts = peers;
         Ok(())
     }
@@ -187,7 +206,10 @@ impl ManageIPC for App {
                 ..
             }
         ) {
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                mode: Mode::Normal,
+                tab: Tab::Contact,
+            };
         }
         Ok(())
     }
@@ -230,10 +252,11 @@ impl ManageIPC for App {
         Ok(())
     }
 
-    fn group_chat_list(
+    fn group_info(
         &mut self,
         group_idx: u16,
         chats: Vec<TuiChat>,
+        updated_members: Vec<(Peer, bool)>,
     ) -> Result<(), Box<dyn Error>> {
         let (false, Some(idx)) = self.current_contact() else {
             return Ok(());
@@ -245,6 +268,12 @@ impl ManageIPC for App {
             return Ok(());
         }
         self.chats = chats;
+        if let Screen::GroupDescription {
+            ref mut members, ..
+        } = self.active_screen
+        {
+            *members = updated_members;
+        }
         Ok(())
     }
 
@@ -257,7 +286,10 @@ impl ManageIPC for App {
             if let Screen::InputScreen { ref mode, .. } = self.active_screen
                 && matches!(mode, InputMode::RenamePeer)
             {
-                self.active_screen = Screen::None;
+                self.active_screen = Screen::None {
+                    mode: Mode::Normal,
+                    tab: Tab::Contact,
+                };
             }
         }
         Ok(())
@@ -273,7 +305,10 @@ impl ManageIPC for App {
         if let Screen::ConfirmScreen { ref mode, .. } = self.active_screen
             && matches!(mode, ConfirmMode::DeletePeer)
         {
-            self.active_screen = Screen::None;
+            self.active_screen = Screen::None {
+                mode: Mode::Normal,
+                tab: Tab::Contact,
+            };
         }
         Ok(())
     }

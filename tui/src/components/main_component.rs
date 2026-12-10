@@ -41,7 +41,7 @@ impl MainComponents for App {
 
         // Inner width of the chat bar minus left and right border width
         let bar_inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
-        let wrapped_lines = self.wrap_text(&self.chat_buf, bar_inner_width);
+        let wrapped_lines = Self::wrap_text(&self.chat_buf, bar_inner_width);
 
         // +2 for top and bottom borders
         let max_bar_height = chunks[1].height.saturating_sub(4).max(3);
@@ -105,7 +105,7 @@ impl MainComponents for App {
             let inner_w = line_area.width.max(1) as usize;
             let char_idx = (*cursor_pos).min(self.chat_buf.chars().count());
             let prefix: String = self.chat_buf.chars().take(char_idx).collect();
-            let prefix_lines = self.wrap_text(&prefix, inner_w);
+            let prefix_lines = Self::wrap_text(&prefix, inner_w);
             let row = prefix_lines
                 .len()
                 .saturating_sub(1)
@@ -158,7 +158,7 @@ impl MainComponents for App {
                 let prefix = format!("{time} {}: ", c.sender_name);
                 let body_width = wrap_width.saturating_sub(prefix.len()).max(1);
 
-                let mut wrapped_chunks = self.wrap_text(&c.data, body_width).into_iter();
+                let mut wrapped_chunks = Self::wrap_text(&c.data, body_width).into_iter();
                 let first_chunk = wrapped_chunks.next().unwrap_or_default();
 
                 let mut lines = vec![Line::from(vec![

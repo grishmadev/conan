@@ -256,7 +256,7 @@ pub async fn listener_actor(
     let (bob_dh, _) = derive_bob_ratchet_key(&shared_secret_bytes);
     let session = RatchetSession::init_receiver(&shared_secret_bytes, bob_dh)?;
 
-    Ok((session, assign_remote_hsid.clone()))
+    Ok((session, *assign_remote_hsid))
 }
 
 /// Act as a Dialer
@@ -503,7 +503,7 @@ pub async fn single_connect_as_dialer(
         }
     };
     let known = dbconn
-        .get_peer_from_addr(&addr)
+        .get_peer_from_addr(addr)
         .ok()
         .ok_or(ConanError::Database(DatabaseError::NotFound))?;
     let trans = dbconn.transaction().unwrap();

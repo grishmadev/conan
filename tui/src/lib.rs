@@ -334,7 +334,7 @@ impl App {
         Ok(())
     }
 
-    fn wrap_text(&self, text: &str, max_width: usize) -> Vec<String> {
+    fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
         if text.is_empty() {
             return vec![String::new()];
         }

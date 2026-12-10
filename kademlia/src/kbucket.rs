@@ -34,13 +34,6 @@ impl KBucket {
         false
     }
 
-    pub fn remove_via_address(&mut self, addr: &str) -> bool {
-        if let Some(idx) = self.nodes.iter().position(|f| f.address() == addr) {
-            return self.remove(idx);
-        }
-        false
-    }
-
     pub fn remove_via_id(&mut self, node: &NodeId) -> bool {
         if let Some(idx) = self.nodes.iter().position(|f| f.node_id() == node) {
             return self.remove(idx);

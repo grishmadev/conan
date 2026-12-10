@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub struct Peer {
     pub id: u16,
     pub name: String,
-    pub address: String,
+    pub address: [u8; 32],
     pub connected: bool,
     pub is_friend: bool,
 }
@@ -14,8 +14,7 @@ pub struct Peer {
 impl Peer {
     /// Builds a Peer struct with given parameters
     #[must_use]
-    pub fn build(name: &str, address: &str, is_friend: bool) -> Self {
-        let address = address.into();
+    pub fn build(name: &str, address: [u8; 32], is_friend: bool) -> Self {
         let name = name.into();
         Self {
             id: 0,
@@ -33,7 +32,7 @@ pub trait PeerData {
     fn list_all_peers(&self, only_friends: bool) -> Result<Vec<Peer>, rusqlite::Error>;
     /// Retrieves a peer by its onion address if it exists
     /// # Errors
-    fn get_peer_from_addr(&self, addr: &str) -> Result<Option<Peer>, rusqlite::Error>;
+    fn get_peer_from_addr(&self, addr: &[u8; 32]) -> Result<Option<Peer>, rusqlite::Error>;
     /// Retrieves a peer by its local database id
     /// # Errors
     fn get_peer_from_id(&self, id: u16) -> Result<Option<Peer>, rusqlite::Error>;
@@ -73,10 +72,10 @@ impl PeerData for Connection {
         Ok(result)
     }
 
-    fn get_peer_from_addr(&self, addr: &str) -> Result<Option<Peer>, rusqlite::Error> {
+    fn get_peer_from_addr(&self, addr: &[u8; 32]) -> Result<Option<Peer>, rusqlite::Error> {
         let mut stmt = self.prepare("SELECT * FROM peer WHERE address = ?1")?;
         let peer = stmt
-            .query_row([&addr], |r| {
+            .query_row([addr], |r| {
                 Ok(Peer {
                     id: r.get(0)?,
                     name: r.get(1)?,

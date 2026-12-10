@@ -37,7 +37,10 @@ pub trait ConanGroup {
     ) -> (SignatureKeyPair, SigningKey, VerifyingKey);
     /// Builds `MlsGroup`
     /// # Errors
-    fn build(expanded_key: &ExpandedKeypair, self_link: &str) -> Result<MlsGroup, Box<dyn Error>>;
+    fn build(
+        expanded_key: &ExpandedKeypair,
+        self_link: &[u8; 32],
+    ) -> Result<MlsGroup, Box<dyn Error>>;
     /// Promote a member to admin and return a Commit
     /// # Errors
     fn promote_to_admin(
@@ -73,10 +76,10 @@ pub trait ConanGroup {
     ) -> Result<MlsMessageOut, Box<dyn Error>>;
     /// List Admins of this group
     /// # Errors
-    fn admins(&self) -> Result<Vec<String>, ConanGroupError>;
+    fn admins(&self) -> Result<Vec<[u8; 32]>, ConanGroupError>;
     /// Returns whether a peer is admin or not
     /// # Errors
-    fn is_admin(&self, address: &str) -> Result<bool, ConanGroupError>;
+    fn is_admin(&self, address: &[u8; 32]) -> Result<bool, ConanGroupError>;
     /// Returns whether self is admin or not
     /// # Errors
     fn am_i_admin(&self) -> Result<(), ConanGroupError>;
@@ -85,7 +88,7 @@ pub trait ConanGroup {
     fn key_package_bundle(
         signer: &SignatureKeyPair,
         provider: &ConanMlsProvider,
-        self_link: &str,
+        self_link: &[u8; 32],
     ) -> Result<KeyPackageBundle, KeyPackageNewError>;
     /// Joins group from provided Welcome
     /// # Errors
@@ -95,7 +98,7 @@ pub trait ConanGroup {
     ) -> Result<MlsGroup, Box<dyn Error>>;
     /// Gets the list of members of a group in Vector of onion link
     /// # Errors
-    fn get_members(&self) -> Result<Vec<String>, Box<dyn Error>>;
+    fn get_members(&self) -> Result<Vec<[u8; 32]>, Box<dyn Error>>;
 }
 
 impl ConanGroup for MlsGroup {
@@ -118,7 +121,7 @@ impl ConanGroup for MlsGroup {
 
     /// Builds `GroupInfo`
     /// # Errors
-    fn build(expanded_key: &ExpandedKeypair, self_link: &str) -> Result<Self, Box<dyn Error>> {
+    fn build(expanded_key: &ExpandedKeypair, self_link: &[u8; 32]) -> Result<Self, Box<dyn Error>> {
         let config = parse_config()?;
         let connection = Connection::open(&config.db_path)?;
         let openmls_store = connection.openmls();
@@ -129,7 +132,7 @@ impl ConanGroup for MlsGroup {
 
         let id_bytes = to_bytes(self_link)?;
         let credential_with_key = CredentialWithKey {
-            credential: BasicCredential::new(id_bytes).into(),
+            credential: BasicCredential::new(self_link.into()).into(),
             signature_key: signer.public().into(),
         };
 
@@ -216,9 +219,8 @@ impl ConanGroup for MlsGroup {
         signer: &SignatureKeyPair,
     ) -> Result<MlsMessageOut, Box<dyn Error>> {
         self.am_i_admin()?;
-        let id_bytes = to_bytes(peer.address.clone())?;
         let leaf_idx = self
-            .member_leaf_index(&BasicCredential::new(id_bytes).into())
+            .member_leaf_index(&BasicCredential::new(peer.address.to_vec()).into())
             .ok_or(ConanError::NotFound("Leaf".into()))?;
         let leaf_idx_slice = std::slice::from_ref(&leaf_idx);
         let (commit, _, _) = self.remove_members(provider, signer, leaf_idx_slice)?;
@@ -226,23 +228,33 @@ impl ConanGroup for MlsGroup {
         Ok(commit)
     }
 
-    fn admins(&self) -> Result<Vec<String>, ConanGroupError> {
-        let Some(UnknownExtension(data)) = self.extensions().unknown(MLS_ADMIN_ID) else {
+    fn admins(&self) -> Result<Vec<[u8; 32]>, ConanGroupError> {
+        let Some(UnknownExtension(admins)) = self.extensions().unknown(MLS_ADMIN_ID) else {
             return Err(ConanGroupError::AdminsNotFound);
         };
-        let Ok(data_des) = from_bytes(data) else {
-            return Err(ConanGroupError::Extraction);
-        };
-        Ok(data_des)
+        if admins.len() % ADDRESS_LENGTH != 0 {
+            return Err(ConanGroupError::Other("Corrupt data".to_string()));
+        }
+        let des_admins: Vec<[u8; 32]> = admins
+            .as_chunks::<ADDRESS_LENGTH>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let mut addr = [0u8; 32];
+                addr.copy_from_slice(chunk);
+                addr
+            })
+            .collect();
+        Ok(des_admins)
     }
 
-    fn is_admin(&self, addr: &str) -> Result<bool, ConanGroupError> {
+    fn is_admin(&self, addr: &[u8; 32]) -> Result<bool, ConanGroupError> {
         let admins = self.admins()?;
         Log::debug(&format!("is_admin: {admins:?}"));
         if admins.is_empty() {
             return Ok(true);
         }
-        if !admins.contains(&addr.into()) {
+        if !admins.contains(addr) {
             return Ok(false);
         }
         Ok(true)
@@ -252,8 +264,7 @@ impl ConanGroup for MlsGroup {
         let d = self
             .member_at(self.own_leaf_index())
             .ok_or(ConanGroupError::NotFound)?;
-        let cred = d.credential.serialized_content();
-        let addr = from_bytes::<String>(cred).unwrap();
+        let addr: [u8; 32] = d.credential.serialized_content().try_into().unwrap();
         if !self.is_admin(&addr)? {
             _ = ConanNotif::Sys("You are not Admin".to_string()).notify();
             return Err(ConanGroupError::NotAdmin);
@@ -264,12 +275,11 @@ impl ConanGroup for MlsGroup {
     fn key_package_bundle(
         signer: &SignatureKeyPair,
         provider: &ConanMlsProvider,
-        self_link: &str,
+        self_link: &[u8; 32],
     ) -> Result<KeyPackageBundle, KeyPackageNewError> {
         let cipher = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-        let id_bytes = to_bytes(self_link).unwrap();
         let credential_with_key = CredentialWithKey {
-            credential: BasicCredential::new(id_bytes).into(),
+            credential: BasicCredential::new(self_link.into()).into(),
             signature_key: signer.public().into(),
         };
         let capabilities = Capabilities::new(
@@ -299,12 +309,12 @@ impl ConanGroup for MlsGroup {
         Ok(group)
     }
 
-    fn get_members(&self) -> Result<Vec<String>, Box<dyn Error>> {
+    fn get_members(&self) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
         let mut result = vec![];
         self.members().for_each(|f| {
             let data = f.credential.serialized_content();
-            let onion_str = from_bytes::<String>(data).unwrap();
-            result.push(onion_str);
+            let conversion = data.try_into().unwrap();
+            result.push(conversion);
         });
         Ok(result)
     }
@@ -316,8 +326,9 @@ pub trait Addr {
 
 impl Addr for Credential {
     fn to_addr(&self) -> String {
-        let data = self.serialized_content();
-        from_bytes::<String>(data).unwrap()
+        let data: [u8; 32] = self.serialized_content().try_into().unwrap();
+        let hsid = HsId::from(data);
+        hsid.display_unredacted().to_string()
     }
 }
 

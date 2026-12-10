@@ -21,7 +21,7 @@ use ssh_encoding::Decode;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::RwLock;
-use std::{error::Error, fs::File, io::Read, str::FromStr, sync::Arc};
+use std::{error::Error, fs::File, io::Read, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::broadcast;
 use tor_hsservice::{HsId, RunningOnionService};
@@ -110,7 +110,7 @@ pub async fn signing_key() -> Result<ExpandedKeypair, Box<dyn Error>> {
 pub fn x25519_handshake(
     remote_public_key: &mut Option<PublicKey>,
     local_public_key: PublicKey,
-    peer_addr: &str,
+    peer_addr: &[u8; 32],
     msg: Msg,
 ) -> Result<(), Box<dyn Error>> {
     let Msg::SignedAndPublicKey(signature, claimed_local_public_key, claimed_remote_public_key) =
@@ -122,9 +122,7 @@ pub fn x25519_handshake(
     if local_public_key != &claimed_local_public_key {
         return Err("local key mismatch. Aborting.".into());
     }
-    let hsid = HsId::from_str(peer_addr)?;
-    let hsid_bytes = hsid.as_ref();
-    let verifying_key = VerifyingKey::from_bytes(hsid_bytes)?;
+    let verifying_key = VerifyingKey::from_bytes(peer_addr)?;
     let signature = Signature::try_from(&signature[..])?;
     let mut combined_key = vec![];
     combined_key.extend_from_slice(local_public_key);
@@ -165,9 +163,9 @@ pub fn derive_bob_ratchet_key(shared_secret: &[u8; 32]) -> (StaticSecret, Public
 pub async fn listener_actor(
     reader: &mut ReadHalf<DataStream>,
     writer: &mut WriteHalf<DataStream>,
-    assign_remote_hsid: &mut Option<String>,
+    assign_remote_hsid: &mut Option<[u8; 32]>,
     local_hsid: HsId,
-) -> Result<(RatchetSession, Option<String>), Box<dyn Error>> {
+) -> Result<(RatchetSession, Option<[u8; 32]>), Box<dyn Error>> {
     // reading dialer's x25519 public key.
     let size = reader.read_u16().await? as usize;
     let mut buf = vec![0u8; size];
@@ -227,7 +225,7 @@ pub async fn listener_actor(
         "Peer's Address: {}",
         remote_hsid.display_unredacted()
     ));
-    *assign_remote_hsid = Some(remote_hsid.display_unredacted().to_string());
+    *assign_remote_hsid = Some(*remote_hsid.as_ref());
     if local_hsid_bytes != &claimed_local_hsid_bytes {
         return Err("HsId key mismatch. Dropping connection.".into());
     }
@@ -269,7 +267,7 @@ pub async fn dialer_actor<R, W>(
     reader: &mut ReadHalf<R>,
     writer: &mut WriteHalf<W>,
     local_hsid: HsId,
-    peer_addr: &str,
+    peer_addr: &[u8; 32],
 ) -> Result<RatchetSession, Box<dyn Error>>
 where
     R: AsyncReadExt,
@@ -315,12 +313,12 @@ where
     Log::info("Signing, Encrypting, Sending Message for approval.");
     let signature = signing_key.sign(&data);
     let local_hsid_bytes = local_hsid.as_ref();
-    let remote_hsid = HsId::from_str(peer_addr)?;
+    let remote_hsid = HsId::from(*peer_addr);
     Log::debug(&format!(
         "Peer's Address: {}",
         remote_hsid.display_unredacted()
     ));
-    let remote_hsid_bytes = remote_hsid.as_ref();
+    let remote_hsid_bytes = peer_addr;
     let msg = Msg::SignedAndPublicKey(
         signature.to_bytes().to_vec(),
         *remote_hsid_bytes,
@@ -409,10 +407,10 @@ pub async fn connect_as_dialer(
     response_sender: broadcast::Sender<(u16, Internal)>,
     peers: Arc<RwLock<HashMap<u16, Slave>>>,
     service: Arc<RunningOnionService>,
-    addr: String,
+    addr: [u8; 32],
 ) -> Result<(), Box<dyn Error>> {
     if let Some(hsid) = service.onion_address()
-        && addr == hsid.display_unredacted().to_string()
+        && &addr == hsid.as_ref()
     {
         msg_sender.send(IPCRes::Error("Cannot connect to Self.".to_string()))?;
         return Ok(());
@@ -434,8 +432,9 @@ pub async fn connect_as_dialer(
     }
     let service = Arc::clone(&service);
     let msg_sender = msg_sender.clone();
+    let display_addr = HsId::from(addr).display_unredacted().to_string();
     for i in 1..=5 {
-        Log::debug(&format!("Connecting to {addr}"));
+        Log::debug(&format!("Connecting to {display_addr}"));
         match single_connect_as_dialer(
             Arc::clone(&tor_client),
             Arc::clone(&service),
@@ -443,7 +442,7 @@ pub async fn connect_as_dialer(
             dbconn,
             response_sender.clone(),
             Arc::clone(&peers),
-            addr.clone(),
+            &addr,
         )
         .await
         {
@@ -481,9 +480,10 @@ pub async fn single_connect_as_dialer(
     dbconn: &mut Connection,
     response_sender: broadcast::Sender<(u16, Internal)>,
     peers: Arc<RwLock<HashMap<u16, Slave>>>,
-    addr: String,
+    addr: &[u8; 32],
 ) -> Result<u16, ConanError> {
-    let stream = match tor_client.connect(&(addr.clone(), SELF_PORT)).await {
+    let display_addr = HsId::from(*addr).display_unredacted().to_string();
+    let stream = match tor_client.connect(&(display_addr, SELF_PORT)).await {
         Ok(stream) => stream,
         Err(e) => {
             Log::err(&format!("Error while Connecting. Likely offline.\n{e:?}"));
@@ -494,7 +494,7 @@ pub async fn single_connect_as_dialer(
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     let local_hsid = service.onion_address().ok_or(ConanError::ParseError)?;
-    let session = match dialer_actor(&mut reader, &mut writer, local_hsid, &addr).await {
+    let session = match dialer_actor(&mut reader, &mut writer, local_hsid, addr).await {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("Error while Reaching out.\n{e:?}");
@@ -511,7 +511,7 @@ pub async fn single_connect_as_dialer(
     let idx = if let Some(known_peer) = known {
         known_peer.id
     } else {
-        let peer = Peer::build(&name, &addr, true);
+        let peer = Peer::build(&name, *addr, true);
         let peer = trans.insert_peer(peer).unwrap();
         peer.id
     };

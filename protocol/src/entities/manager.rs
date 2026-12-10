@@ -41,7 +41,6 @@ use safelog::DisplayRedacted;
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
-    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -138,7 +137,7 @@ impl Manager {
         conn.execute(
             "INSERT INTO peer (id, name, address, is_friend) VALUES (1, 'Me', ?1, TRUE)
              ON CONFLICT(id) DO UPDATE SET address = excluded.address",
-            [hsid.display_unredacted().to_string()],
+            [*hsid.as_ref()],
         )?;
         let (response_sender, response_receiver) =
             broadcast::channel::<(u16, Internal)>(BOUNDED_CHANNEL_SIZE);
@@ -264,14 +263,14 @@ impl Manager {
     /// Connects to Peer's Tor Address as a dialer (Seeking connection)
     /// # Errors
     /// # Panics
-    pub fn connect_as_dialer(&mut self, addr: String) -> Result<(), Box<dyn Error>> {
+    pub fn connect_as_dialer(&mut self, addr: [u8; 32]) -> Result<(), Box<dyn Error>> {
         let tor_client = Arc::clone(&self.tor_client);
         let msg_sender = self.msg_sender.clone();
         let mut dbconn = Connection::open(&self.config.db_path)?;
         let response_sender = self.response_sender.clone();
         let peers = Arc::clone(&self.peers);
         if let Some(hsid) = self.service.onion_address()
-            && addr == hsid.display_unredacted().to_string()
+            && HsId::from(addr) == hsid
         {
             msg_sender.send(IPCRes::Error("Cannot connect to Self.".to_string()))?;
             return Ok(());
@@ -354,7 +353,7 @@ impl Manager {
             .dbconn
             .get_peer_from_id(1)?
             .ok_or(DatabaseError::NotFound)?;
-        let mut table = RoutingTable::new(me.address.as_str());
+        let mut table = RoutingTable::new(&me.address);
         self.fill_routing_table(&mut table, group_idx)?;
         groups.insert(group_idx, (group, table));
         if let Ok(mut invitation) = self.invitation_memory.write() {
@@ -373,7 +372,6 @@ impl Manager {
         let groups = Arc::clone(&self.groups);
         let invitation_memory = Arc::clone(&self.invitation_memory);
         let dbconn = self.dbconn.try_clone()?;
-        // let config = self.config.clone();
         let expanded_key =
             ExpandedKeypair::from_secret_key_bytes(self.identity_key.to_secret_key_bytes())
                 .ok_or(ConanError::NotFound("Identity key".to_string()))?;
@@ -453,7 +451,7 @@ impl Manager {
                     &mut dbconn,
                     response_sender,
                     peers,
-                    peer.address,
+                    &peer.address,
                 )
                 .await
             });
@@ -492,7 +490,7 @@ impl Manager {
             .dbconn
             .get_peer_from_id(1)?
             .ok_or(DatabaseError::NotFound)?;
-        let mut table = RoutingTable::new(me.address.as_str());
+        let mut table = RoutingTable::new(&me.address);
         self.fill_routing_table(&mut table, dbgroup.id)?;
         // Inserting group in memory
         self.groups
@@ -596,7 +594,7 @@ impl Manager {
         let commit = grp.remove_member(&peer, &self.provider, &signer)?;
         self.send_commit(grp, &commit)?;
         self.dbconn.remove_member(peer.id, dbgrp.id)?;
-        rt_table.remove_peer(&NodeId::from(peer.address.as_str()));
+        rt_table.remove_peer(&NodeId::from(peer.address));
         Ok(())
     }
 
@@ -638,12 +636,12 @@ impl Manager {
             .dbconn
             .get_peer_from_id(1)?
             .ok_or("Local peer not found in DB")?;
-        let self_nodeid = NodeId::from(me.address.as_str());
+        let self_nodeid = NodeId::from(me.address);
 
         // Sort by XOR distance to local node
         all_members.sort_by(|a, b| {
-            let dist_a = self_nodeid.distance(&NodeId::from(a.0.address.as_str()));
-            let dist_b = self_nodeid.distance(&NodeId::from(b.0.address.as_str()));
+            let dist_a = self_nodeid.distance(&NodeId::from(a.0.address));
+            let dist_b = self_nodeid.distance(&NodeId::from(b.0.address));
             dist_a.cmp(&dist_b)
         });
 
@@ -667,7 +665,7 @@ impl Manager {
                 continue;
             }
 
-            let peer_nodeid = NodeId::from(peer.address.as_str());
+            let peer_nodeid = NodeId::from(peer.address);
 
             // Deterministic check: Prevent double-dialing.
             // If our ID is greater, we only dial if we have zero active connections (bootstrap fallback).

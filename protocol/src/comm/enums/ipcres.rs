@@ -2,13 +2,15 @@ use bincode::{Decode, Encode};
 use conandatabase::entities::{group::DBGroup, peer::Peer, tuichat::TuiChat};
 use serde::{Deserialize, Serialize};
 
+use crate::extras::peer_extra::DisplayPeer;
+
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum IPCRes {
     /// Response for Server Status
     ServerStarted(bool),
     /// Response for added peer (Peer)
-    AddedPeer(Peer),
+    AddedPeer(DisplayPeer),
     /// Response for successful connection (peer id, connected)
     Connected(u16, bool),
     /// Response for Successful Text Response (peer idx, message)
@@ -18,7 +20,7 @@ pub enum IPCRes {
     /// Response for general Error
     Error(String),
     /// Response for List of Peers
-    PeerList(Vec<Peer>),
+    PeerList(Vec<DisplayPeer>),
     /// Response for Chat List
     ChatList {
         /// Peer id

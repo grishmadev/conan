@@ -154,7 +154,7 @@ impl Slave {
             peer
         } else {
             let name = generate_name(4..10);
-            dbconn.insert_peer(Peer::build(&name, &remote_hsid, true))?
+            dbconn.insert_peer(Peer::build(&name, remote_hsid, true))?
         };
         let name = peer.name;
         self.id = peer.id;

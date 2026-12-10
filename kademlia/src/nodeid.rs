@@ -7,10 +7,9 @@ use tor_hsservice::HsId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId([u8; 32]);
 
-impl From<&str> for NodeId {
-    fn from(value: &str) -> Self {
-        let clean = value.trim_end_matches(".onion");
-        let hash = Sha256::digest(clean.as_bytes()).into();
+impl From<[u8; 32]> for NodeId {
+    fn from(value: [u8; 32]) -> Self {
+        let hash = Sha256::digest(value).into();
         Self(hash)
     }
 }
@@ -41,47 +40,30 @@ impl NodeId {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Node {
     id: NodeId,
-    address: String,
 }
 
 impl Node {
     #[must_use]
-    pub fn new(address: &str) -> Self {
+    pub fn new(address: &[u8; 32]) -> Self {
         Self {
-            id: NodeId::from(address),
-            address: address.to_string(),
+            id: NodeId::from(*address),
         }
     }
     #[must_use]
     pub fn node_id(&self) -> &NodeId {
         &self.id
     }
-    #[must_use]
-    pub fn address(&self) -> String {
-        self.address.clone()
-    }
 }
 
 impl Display for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.address)
+        write!(f, "{}", HsId::from(self.id.0).display_unredacted())
     }
 }
 impl From<HsId> for Node {
     fn from(value: HsId) -> Self {
-        let address = value.display_unredacted().to_string();
         Node {
-            id: NodeId::from(address.as_str()),
-            address,
-        }
-    }
-}
-
-impl From<&str> for Node {
-    fn from(value: &str) -> Self {
-        Self {
-            id: NodeId::from(value),
-            address: value.to_string(),
+            id: NodeId::from(*value.as_ref()),
         }
     }
 }

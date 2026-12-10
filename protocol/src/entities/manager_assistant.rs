@@ -13,9 +13,10 @@ use crate::{
         to_bytes,
     },
     config::parse_config,
+    constants::{ADDRESS_LENGTH, MLS_ADMIN_ID},
     entities::slave::Slave,
     extras::mls_provider::ConanMlsProvider,
-    mls::{Addr, ConanGroup, ConanGroupError},
+    mls::{ConanGroup, ConanGroupError},
 };
 use conan_extras::{codec::JsonCodec, generate_name, logs::Log};
 use conan_kademlia::{RoutingTable, nodeid::NodeId};
@@ -133,8 +134,8 @@ impl CommandHandler {
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
         let peers = Arc::clone(&self.peers);
         let provider = ConanMlsProvider::new(&self.dbconn.openmls())?;
-        let self_link = self.dbconn.get_peer_from_id(1)?.unwrap().address;
-        let key_package = MlsGroup::key_package_bundle(&signer, &provider, &self_link)?;
+        let addr = self.dbconn.get_peer_from_id(1)?.unwrap().address;
+        let key_package = MlsGroup::key_package_bundle(&signer, &provider, &addr)?;
         let Ok(mut peers) = peers.write() else {
             return Err(ConanError::ParseError.into());
         };
@@ -175,7 +176,7 @@ impl CommandHandler {
                 .ok_or(ConanGroupError::NotFound)?;
             let dbgrp = self.dbconn.get_group_by_group_id(group_id)?;
             let me = self.dbconn.get_peer_from_id(1)?.unwrap();
-            let mut table = RoutingTable::new(me.address.as_str());
+            let mut table = RoutingTable::new(&me.address);
             self.fill_routing_table(&mut table, dbgrp.id)?;
             groups.insert(dbgrp.id, (grp, table));
             let Some(target_group) = groups
@@ -245,7 +246,7 @@ impl CommandHandler {
         let dbgroup = self.dbconn.insert_group(dbgroup)?;
         for m in mls_grp.get_members()? {
             let is_admin = self.dbconn.get_peer_from_addr(&m)?.is_some() && mls_grp.is_admin(&m)?;
-            let peer = Peer::build(&generate_name(3..10), &m, false);
+            let peer = Peer::build(&generate_name(3..10), m, false);
             self.dbconn.insert_member(dbgroup.id, peer, is_admin)?;
         }
         peer.command_sender
@@ -274,7 +275,7 @@ impl CommandHandler {
             .ok_or(ConanError::NotFound("Peer".to_string()))?;
         let db_group = self.dbconn.get_group_by_group_id(group_id)?;
         let me = self.dbconn.get_peer_from_id(1)?.unwrap();
-        let mut table = RoutingTable::new(me.address.as_str());
+        let mut table = RoutingTable::new(&me.address);
         self.fill_routing_table(&mut table, db_group.id)?;
         table.add_peer(&peer.address);
         if let Ok(mut groups) = self.groups.write() {
@@ -308,7 +309,7 @@ impl CommandHandler {
             .dbconn
             .get_peer_from_id(peer_idx)?
             .ok_or(DatabaseError::NotFound)?;
-        rt_table.remove_peer(&NodeId::from(peer.address.as_str()));
+        rt_table.remove_peer(&NodeId::from(peer.address));
         group.clear_pending_commit(&self.openmls_store)?;
         let db_group = self.dbconn.get_group_by_group_id(&group_id.to_vec())?;
         if group.members().next().is_none() {
@@ -359,7 +360,7 @@ impl CommandHandler {
         peer_idx: u16,
         group_id: &[u8],
         msg: ApplicationMessage,
-        sender_addr: &str,
+        sender_addr: &[u8; 32],
     ) -> Result<(), Box<dyn Error>> {
         Log::debug("Application Message");
         let content = msg.into_bytes();
@@ -378,7 +379,7 @@ impl CommandHandler {
                 self.dbconn.insert_group_chat(gc)?;
             }
             CustomMsg::RemoveFromGroup(group_id, peer_addr) => {
-                self.handle_removed_from_group(sender_addr, peer_addr, &group_id)?;
+                self.handle_removed_from_group(sender_addr, &peer_addr, &group_id)?;
             }
         }
         Ok(())
@@ -388,7 +389,7 @@ impl CommandHandler {
         &self,
         group_id: &[u8],
         proposal: &QueuedProposal,
-        sender_addr: &str,
+        sender_addr: &[u8; 32],
     ) -> Result<(), Box<dyn Error>> {
         let mut groups = self.groups.write().unwrap();
         let dbgroup = self.dbconn.get_group_by_group_id(group_id)?;
@@ -443,7 +444,7 @@ impl CommandHandler {
     fn handle_staged_commit_messsage(
         &self,
         group_id: &[u8],
-        sender_addr: &str,
+        sender_addr: &[u8; 32],
         commit: StagedCommit,
     ) -> Result<(), Box<dyn Error>> {
         let mut groups = self.groups.write().unwrap();
@@ -471,7 +472,7 @@ impl CommandHandler {
             let peer = if let Some(peer) = self.dbconn.get_peer_from_addr(&cred)? {
                 peer
             } else {
-                Peer::build(&generate_name(3..8), &cred, false)
+                Peer::build(&generate_name(3..8), *cred, false)
             };
             self.dbconn.insert_member(dbgroup.id, peer, false)?;
         }
@@ -480,8 +481,8 @@ impl CommandHandler {
             let member = group
                 .member_at(kp.removed())
                 .ok_or(ConanError::NotFound("Member".to_string()))?;
-            let addr = member.credential.to_addr();
-            let peer = self.dbconn.get_peer_from_addr(&addr)?.unwrap();
+            let addr = member.credential.serialized_content().try_into().unwrap();
+            let peer = self.dbconn.get_peer_from_addr(addr)?.unwrap();
             self.dbconn.remove_member(peer.id, dbgroup.id)?;
         }
         group.merge_staged_commit(&self.provider, commit)?;
@@ -509,7 +510,7 @@ impl CommandHandler {
             let mut group_vec = groups.iter_mut().collect::<Vec<_>>();
             for (idx, (grp, rt_table)) in &mut group_vec {
                 let dbpeer = self.dbconn.get_peer_from_id(peer_idx)?.unwrap();
-                rt_table.remove_peer(&NodeId::from(dbpeer.address.as_str()));
+                rt_table.remove_peer(&NodeId::from(dbpeer.address));
                 let mut members = grp.get_members()?;
                 for idx in 0..members.len() {
                     let Some(m) = &members.get(idx) else {
@@ -575,14 +576,15 @@ impl CommandHandler {
     /// `group_id` - from where to kick
     pub fn handle_removed_from_group(
         &self,
-        sender_addr: &str,
-        peer_addr: [u8; 32],
+        sender_addr: &[u8; 32],
+        peer_addr: &[u8; 32],
         group_id: &[u8],
     ) -> Result<(), Box<dyn Error>> {
         let sender = self.dbconn.get_peer_from_addr(sender_addr)?.unwrap();
-        let target_addr = HsId::from(peer_addr).display_redacted().to_string();
+        let target_addr = HsId::from(*peer_addr).display_unredacted().to_string();
+        Log::debug(&format!("Member to remove: {target_addr}"));
         let dbgrp = self.dbconn.get_group_by_group_id(group_id)?;
-        let target_peer = self.dbconn.get_peer_from_addr(&target_addr)?.unwrap();
+        let target_peer = self.dbconn.get_peer_from_addr(peer_addr)?.unwrap();
         let self_peer = self.dbconn.get_peer_from_id(1).unwrap().unwrap();
         let mut groups = self.groups.write().unwrap();
         let (group, _) = groups.get_mut(&dbgrp.id).ok_or(ConanGroupError::NotFound)?;

@@ -30,3 +30,6 @@ pub const MLS_ADMIN_ID: u16 = 0xF001;
 
 /// Maintaining connection for mesh network
 pub const CONSISTENT_CONNECTION_LIMIT: usize = 3;
+
+/// Address length of a tor address in bytes form
+pub const ADDRESS_LENGTH: usize = 32;

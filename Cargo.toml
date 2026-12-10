@@ -13,18 +13,18 @@ members = [
 
 [workspace.package]
 authors = ["grishma <grishmadev@proton.me>"]
-version = "2.2.0"
+version = "2.2.1"
 license = "MIT"
 edition = "2024"
 rust-version = "1.90"
 repository = "https://github.com/grishmadev/conan"
 
 [workspace.dependencies]
-conan-protocol = { path = "protocol/", version = "2.2.0" }
-conan-database = { path = "database/", version = "2.2.0" }
-conan-extras = { path = "extras/", version = "2.2.0" }
-conan-crypto = { path = "crypto/", version = "2.2.0" }
-conan-kademlia = { path = "kademlia/", version = "2.2.0" }
+conan-protocol = { path = "protocol/", version = "2.2.1" }
+conan-database = { path = "database/", version = "2.2.1" }
+conan-extras = { path = "extras/", version = "2.2.1" }
+conan-crypto = { path = "crypto/", version = "2.2.1" }
+conan-kademlia = { path = "kademlia/", version = "2.2.1" }
 tokio = { version = "1.52.3", features = ["full"] }
 arti-client = { version = "0.45.0", features = [
   "onion-service-client",
@@ -36,10 +36,7 @@ tor-rtcompat = "0.45.0"
 tor-cell = "0.45.0"
 tor-hscrypto = "0.45.0"
 tor-llcrypto = "0.45.0"
-tokio-rustls = "0.26.4"
-rustls = "0.23.41"
 tracing-subscriber = "0.3.23"
-reqwest = "0.13.4"
 serde_json = "1.0.150"
 serde = { version = "1.0.228", features = ["derive"] }
 futures = "0.3.32"

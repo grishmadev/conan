@@ -479,10 +479,23 @@ impl CommandHandler {
             )))?;
             return Err(ConanGroupError::NotAdmin.into());
         }
+        if let Some(UnknownExtension(recv_data)) =
+            commit.group_context().extensions().unknown(MLS_ADMIN_ID)
+            && let Some(UnknownExtension(stored_data)) = group.extensions().unknown(MLS_ADMIN_ID)
+            && recv_data != stored_data
+        {
+            let admins = group.admins()?;
+            self.update_admins(dbgroup.id, &admins, recv_data)?;
+        }
         for p in commit.add_proposals() {
             let kp = p.add_proposal().key_package();
-            let cred = kp.leaf_node().credential().to_addr();
-            let peer = if let Some(peer) = self.dbconn.get_peer_from_addr(&cred)? {
+            let cred = kp
+                .leaf_node()
+                .credential()
+                .serialized_content()
+                .try_into()
+                .unwrap();
+            let peer = if let Some(peer) = self.dbconn.get_peer_from_addr(cred)? {
                 peer
             } else {
                 Peer::build(&generate_name(3..8), *cred, false)
@@ -499,6 +512,40 @@ impl CommandHandler {
             self.dbconn.remove_member(peer.id, dbgroup.id)?;
         }
         group.merge_staged_commit(&self.provider, commit)?;
+        Ok(())
+    }
+
+    fn update_admins(
+        &self,
+        group_id: u16,
+        old: &[[u8; 32]],
+        list: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        let old_set = HashSet::<&[u8; 32]>::from_iter(old.iter());
+        let mut new_set = HashSet::new();
+        let mut promote_list = vec![];
+        let mut demote_list = vec![];
+        // scanning the list for promoted members
+        list.as_chunks::<ADDRESS_LENGTH>().0.iter().for_each(|c| {
+            new_set.insert(c);
+            if !old_set.contains(c) {
+                promote_list.push(c);
+            }
+        });
+        // scanning the list for demoted members
+        for c in old {
+            if !new_set.contains(c) {
+                demote_list.push(c);
+            }
+        }
+        for addr in promote_list {
+            let peer = self.dbconn.get_peer_from_addr(addr)?.unwrap();
+            self.dbconn.promote_member(peer.id, group_id)?;
+        }
+        for addr in demote_list {
+            let peer = self.dbconn.get_peer_from_addr(addr)?.unwrap();
+            self.dbconn.demote_member(peer.id, group_id)?;
+        }
         Ok(())
     }
 
@@ -599,8 +646,10 @@ impl CommandHandler {
         let dbgrp = self.dbconn.get_group_by_group_id(group_id)?;
         let target_peer = self.dbconn.get_peer_from_addr(peer_addr)?.unwrap();
         let self_peer = self.dbconn.get_peer_from_id(1).unwrap().unwrap();
-        let mut groups = self.groups.write().unwrap();
+        let guard = Arc::clone(&self.groups);
+        let mut groups = guard.write().unwrap();
         let (group, _) = groups.get_mut(&dbgrp.id).ok_or(ConanGroupError::NotFound)?;
+
         // if sender is not an admin, do nothing
         if !group.is_admin(&sender.address)? {
             Log::debug("checkpoint 4");

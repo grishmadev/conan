@@ -1,18 +1,15 @@
 use crate::comm::enums::error::ConanError;
 use crate::comm::notification::ConanNotif;
-use crate::constants::MLS_ADMIN_ID;
+use crate::config::parse_config;
+use crate::constants::{ADDRESS_LENGTH, MLS_ADMIN_ID};
 use crate::extras::mls_provider::ConanMlsProvider;
-use crate::{
-    comm::{from_bytes, to_bytes},
-    config::parse_config,
-};
 use conan_extras::codec::JsonCodec;
 use conan_extras::logs::Log;
 use conandatabase::ConnectionClone;
 use conandatabase::entities::peer::Peer;
 use conandatabase::{FromConnection, rusqlite::Connection};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use openmls::extensions::ExtensionType;
+use openmls::extensions::{ExtensionType, RequiredCapabilitiesExtension};
 use openmls::prelude::{
     Capabilities, Credential, Extension, Extensions, MlsMessageOut, UnknownExtension,
 };
@@ -25,8 +22,10 @@ use openmls::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_sqlite_storage::SqliteStorageProvider;
+use safelog::DisplayRedacted;
 use std::error::Error;
 use thiserror::Error;
+use tor_hsservice::HsId;
 use tor_llcrypto::pk::ed25519::ExpandedKeypair;
 
 pub trait ConanGroup {
@@ -130,25 +129,26 @@ impl ConanGroup for MlsGroup {
         let (signer, _, _) = Self::signer_from_expanded_key(expanded_key);
         signer.store(&openmls_store)?;
 
-        let id_bytes = to_bytes(self_link)?;
         let credential_with_key = CredentialWithKey {
             credential: BasicCredential::new(self_link.into()).into(),
             signature_key: signer.public().into(),
         };
 
-        let admins = vec![self_link.to_string()];
-        let admins_ser = to_bytes(&admins)?;
-        let capabilities = Capabilities::new(
-            None,
-            None,
-            Some(&[ExtensionType::Unknown(MLS_ADMIN_ID)]),
-            None,
-            None,
-        );
+        let admins = vec![*self_link];
+        let mut admins_ser = vec![];
+        // concatenates the admins together
+        for admin in admins {
+            admins_ser.extend_from_slice(&admin);
+        }
+        let required_extensions = &[ExtensionType::Unknown(MLS_ADMIN_ID)];
+        let capabilities = Capabilities::new(None, None, Some(required_extensions), None, None);
         let mut extensions = Extensions::empty();
         extensions.add(Extension::Unknown(
             MLS_ADMIN_ID,
             UnknownExtension(admins_ser),
+        ))?;
+        extensions.add(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(required_extensions, &[], &[]),
         ))?;
         let grp_config = MlsGroupCreateConfigBuilder::default()
             .use_ratchet_tree_extension(true)
@@ -157,7 +157,6 @@ impl ConanGroup for MlsGroup {
             .build();
 
         let group = MlsGroup::new(&provider, &signer, &grp_config, credential_with_key)?;
-
         Ok(group)
     }
 
@@ -172,11 +171,19 @@ impl ConanGroup for MlsGroup {
         // And they WILL find out if you pass an illegal action in the group
         let mut admins = self.admins()?;
         self.am_i_admin()?;
-        admins.push(peer.address.clone());
+        admins.push(peer.address);
+        let mut ser_admins = vec![];
+        for admin in admins {
+            ser_admins.extend_from_slice(&admin);
+        }
+        let required_extensions = &[ExtensionType::Unknown(MLS_ADMIN_ID)];
         let mut extensions = Extensions::empty();
         extensions.add(Extension::Unknown(
             MLS_ADMIN_ID,
-            UnknownExtension(to_bytes(admins)?),
+            UnknownExtension(ser_admins),
+        ))?;
+        extensions.add(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(required_extensions, &[], &[]),
         ))?;
         let (commit, _, _) = self.update_group_context_extensions(provider, extensions, signer)?;
         Ok(commit)
@@ -191,10 +198,18 @@ impl ConanGroup for MlsGroup {
         self.am_i_admin()?;
         let mut admins = self.admins()?;
         admins.retain(|x| x != &peer.address);
+        let mut ser_admins = vec![];
+        for admin in admins {
+            ser_admins.extend_from_slice(&admin);
+        }
+        let required_extensions = &[ExtensionType::Unknown(MLS_ADMIN_ID)];
         let mut extensions = Extensions::empty();
         extensions.add(Extension::Unknown(
             MLS_ADMIN_ID,
-            UnknownExtension(to_bytes(admins)?),
+            UnknownExtension(ser_admins),
+        ))?;
+        extensions.add(Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(required_extensions, &[], &[]),
         ))?;
         let (commit, _, _) = self.update_group_context_extensions(provider, extensions, signer)?;
         Ok(commit)

@@ -378,6 +378,7 @@ impl Manager {
         let provider = ConanMlsProvider::new(&dbconn.openmls())?;
         self.server_ready.store(true, Ordering::SeqCst);
         let sndr = self.asst_sndr.clone();
+        let msg_sender = self.msg_sender.clone();
         tokio::spawn(async move {
             let cmdhandler = CommandHandler::new(
                 peers,
@@ -607,6 +608,11 @@ impl Manager {
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
         let commit = grp.promote_to_admin(&peer, &self.provider, &signer)?;
         self.send_commit(grp, &commit)?;
+        grp.merge_pending_commit(&self.provider)?;
+        let dbgroup = self
+            .dbconn
+            .get_group_by_group_id(&grp.group_id().to_vec())?;
+        self.dbconn.promote_member(peer_id, dbgroup.id)?;
         Ok(())
     }
 
@@ -620,6 +626,11 @@ impl Manager {
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
         let commit = grp.demote_to_member(&peer, &self.provider, &signer)?;
         self.send_commit(grp, &commit)?;
+        grp.merge_pending_commit(&self.provider)?;
+        let dbgroup = self
+            .dbconn
+            .get_group_by_group_id(&grp.group_id().to_vec())?;
+        self.dbconn.demote_member(peer_id, dbgroup.id)?;
         Ok(())
     }
 

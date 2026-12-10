@@ -14,13 +14,16 @@ use conanprotocol::{
         msg::{Msg, SlaveCmd},
     },
     entities::manager::Manager,
+    extras::peer_extra::PeerAddrToStr,
     mls::ConanGroup,
 };
 use openmls::group::MlsGroup;
 use std::{
     error::Error,
+    str::FromStr,
     sync::{Arc, atomic::Ordering},
 };
+use tor_hsservice::HsId;
 use tor_llcrypto::pk::ed25519::ExpandedKeypair;
 
 /// Command handler of the Conan server.
@@ -193,9 +196,12 @@ impl ServerHandler {
     /// the response cannot be sent to the TUI.
     fn add_peer(&self, addr: &str) -> Result<(), Box<dyn Error>> {
         let name = generate_name(3..8);
+        let addr = HsId::from_str(addr)?.into();
         let peer = Peer::build(&name, addr, true);
         let peer = self.manager.dbconn.insert_peer(peer)?;
-        self.manager.msg_sender.send(IPCRes::AddedPeer(peer))?;
+        self.manager
+            .msg_sender
+            .send(IPCRes::AddedPeer(peer.to_display_peer()))?;
         Ok(())
     }
 
@@ -224,8 +230,9 @@ impl ServerHandler {
             self.manager.msg_sender.send(res)?;
             self.manager.waitlist.remove(&peer_id);
         } else if present_in_waitlist {
-            let res = IPCRes::Connected(peer_id, false);
-            self.manager.msg_sender.send(res)?;
+            self.manager
+                .msg_sender
+                .send(IPCRes::Connected(peer_id, false))?;
         } else {
             let dbpeer = self.manager.dbconn.get_peer_from_id(peer_id)?.unwrap();
             if let Err(e) = self.manager.connect_as_dialer(dbpeer.address) {
@@ -312,15 +319,17 @@ impl ServerHandler {
     /// Panics if the list of the active peers is locked.
     fn peer_list(&self) -> Result<(), Box<dyn Error>> {
         let manager = &self.manager;
-        let mut peers = manager.dbconn.list_all_peers(true)?;
+        let peers = manager.dbconn.list_all_peers(true)?;
+        let mut res = vec![];
         if let Ok(mem_slaves) = Arc::clone(&manager.peers).read() {
-            let iter = peers.iter_mut();
+            let iter = peers.into_iter();
             #[allow(clippy::cast_possible_truncation)]
-            for p in iter {
+            for mut p in iter {
                 p.connected = mem_slaves.contains_key(&p.id);
+                res.push(p.to_display_peer());
             }
         }
-        manager.msg_sender.send(IPCRes::PeerList(peers))?;
+        manager.msg_sender.send(IPCRes::PeerList(res))?;
         Ok(())
     }
 
@@ -444,13 +453,13 @@ impl ServerHandler {
     ///
     /// Panics if the list of the active peers is locked.
     fn add_to_group(&self, group_idx: u16, peer_idx: u16) -> Result<(), Box<dyn Error>> {
-        if !self.manager.peers.read().unwrap().contains_key(&peer_idx) {
+        if self.manager.peers.read().unwrap().contains_key(&peer_idx) {
+            self.manager.make_peer_join_group(peer_idx, group_idx)?;
+        } else {
             self.manager
                 .msg_sender
                 .send(IPCRes::Error("Peer not conneced.".into()))?;
-            return Ok(());
         }
-        self.manager.make_peer_join_group(peer_idx, group_idx)?;
         Ok(())
     }
 
@@ -468,12 +477,9 @@ impl ServerHandler {
     /// Panics if the group is not loaded in memory.
     fn remove_from_group(&self, group_idx: u16, peer_idx: u16) -> Result<(), Box<dyn Error>> {
         Log::debug(&format!(
-            "Remove from group called for grp idx: {group_idx}"
+            "Remove from group called for grp idx: {group_idx}, peer_idx: {peer_idx}"
         ));
         if let Ok(mut groups) = self.manager.groups.write() {
-            for g in groups.iter() {
-                Log::debug(&format!("groups: {} => {:?}", g.0, g.1.1.peers()));
-            }
             let Some((target_grp, rt_table)) = groups.get_mut(&group_idx) else {
                 self.manager.msg_sender.send(IPCRes::Notification(
                     "Group not loaded. Connect to group first.".to_string(),
@@ -518,7 +524,6 @@ impl ServerHandler {
     ///
     /// Panics if the list of the active groups is locked.
     fn group_connect(&mut self, idx: u16) -> Result<(), Box<dyn Error>> {
-        Log::debug("Group Connect called");
         let group = self.manager.get_mls_group_from_idx(idx)?;
         self.manager.connect_to_group(group)?;
         Ok(())

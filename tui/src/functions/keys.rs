@@ -709,10 +709,22 @@ impl Keys for App {
                     let option = &options[*option_idx as usize];
                     match *option {
                         GroupOptions::PromoteMember => {
-                            _ = self.sender.send(IPCCmd::Promote(*group_idx, *member_idx));
+                            let (Some(group), Some(member)) = (
+                                self.groups.get(*group_idx as usize),
+                                self.contacts.get(*member_idx as usize),
+                            ) else {
+                                return Ok(());
+                            };
+                            _ = self.sender.send(IPCCmd::Promote(group.id, member.id));
                         }
                         GroupOptions::DemoteMember => {
-                            _ = self.sender.send(IPCCmd::Demote(*group_idx, *member_idx));
+                            let (Some(group), Some(member)) = (
+                                self.groups.get(*group_idx as usize),
+                                self.contacts.get(*member_idx as usize),
+                            ) else {
+                                return Ok(());
+                            };
+                            _ = self.sender.send(IPCCmd::Demote(group.id, member.id));
                         }
                         GroupOptions::RemoveMember => {
                             let group_id = if let Some(group) = self.groups.get(*group_idx as usize)

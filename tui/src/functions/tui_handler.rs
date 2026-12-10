@@ -4,7 +4,10 @@ use std::{
 };
 
 use conandatabase::entities::{group::DBGroup, peer::Peer, tuichat::TuiChat};
-use conanprotocol::comm::enums::{ipccmd::IPCCmd, ipcres::IPCRes};
+use conanprotocol::{
+    comm::enums::{ipccmd::IPCCmd, ipcres::IPCRes},
+    extras::peer_extra::DisplayPeer,
+};
 
 use crate::{
     App,
@@ -22,8 +25,10 @@ pub trait ManageIPC {
         &mut self,
         response: bool,
     ) -> impl Future<Output = Result<(), Box<dyn Error>>>;
+    ///
     /// # Errors
-    fn added_peer(&mut self, peer: Peer) -> impl Future<Output = Result<(), Box<dyn Error>>>;
+    fn added_peer(&mut self, peer: DisplayPeer)
+    -> impl Future<Output = Result<(), Box<dyn Error>>>;
     /// # Errors
     fn connected(
         &mut self,
@@ -35,7 +40,7 @@ pub trait ManageIPC {
     /// # Errors
     fn notification(&mut self, text: String) -> Result<(), Box<dyn Error>>;
     /// # Errors
-    fn peer_list(&mut self, peers: Vec<Peer>) -> Result<(), Box<dyn Error>>;
+    fn peer_list(&mut self, peers: Vec<DisplayPeer>) -> Result<(), Box<dyn Error>>;
     /// # Errors
     fn group_connected(&mut self, msg: String) -> Result<(), Box<dyn Error>>;
     /// # Errors
@@ -137,7 +142,7 @@ impl ManageIPC for App {
         Ok(())
     }
 
-    async fn added_peer(&mut self, peer: Peer) -> Result<(), Box<dyn Error>> {
+    async fn added_peer(&mut self, peer: DisplayPeer) -> Result<(), Box<dyn Error>> {
         self.notification = Some(("Added Peer.".into(), Instant::now()));
         let cmd = IPCCmd::Connect(peer.id);
         self.active_screen = Screen::LoadingScreen {
@@ -187,7 +192,7 @@ impl ManageIPC for App {
         Ok(())
     }
 
-    fn peer_list(&mut self, peers: Vec<Peer>) -> Result<(), Box<dyn Error>> {
+    fn peer_list(&mut self, peers: Vec<DisplayPeer>) -> Result<(), Box<dyn Error>> {
         self.contacts = peers;
         Ok(())
     }

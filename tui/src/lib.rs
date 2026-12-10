@@ -9,17 +9,18 @@ use std::{
 };
 
 use bincode::config;
-use conandatabase::entities::{group::DBGroup, peer::Peer, tuichat::TuiChat};
+use conandatabase::entities::{group::DBGroup, tuichat::TuiChat};
 use conanprotocol::{
     comm::{
         encode,
         enums::{ipccmd::IPCCmd, ipcres::IPCRes},
     },
     config::ConanConfig,
+    extras::peer_extra::DisplayPeer,
 };
 use ratatui::{
     Frame, Terminal,
-    layout::{Constraint, Direction, HorizontalAlignment, Layout},
+    layout::HorizontalAlignment,
     prelude::CrosstermBackend,
     text::Line,
     widgets::{Block, Borders, ListState, Padding},
@@ -54,7 +55,7 @@ pub struct App {
     /// Whether app running
     pub running: bool,
     /// List of all the contacts
-    pub contacts: Vec<Peer>,
+    pub contacts: Vec<DisplayPeer>,
     /// List of all the groups
     pub groups: Vec<DBGroup>,
     /// Current contact
@@ -190,9 +191,6 @@ impl App {
         } else {
             String::new()
         };
-        let Screen::None { tab, .. } = &self.active_screen else {
-            return;
-        };
         let main_block = Block::new()
             .title_top(
                 Line::from(format!(" Conan - {userid} ")).alignment(HorizontalAlignment::Center),
@@ -203,29 +201,7 @@ impl App {
 
         let inner_block = main_block.inner(area);
 
-        let chunks = Layout::default()
-            .constraints([Constraint::Min(30), Constraint::Percentage(100)])
-            .spacing(1)
-            .margin(1)
-            .direction(Direction::Horizontal)
-            .split(inner_block);
-        let contact_selected = matches!(tab, Tab::Contact);
-        self.render_contact_list(f, chunks[0], contact_selected);
-
-        let chat_block = Layout::default()
-            .constraints([Constraint::Percentage(100), Constraint::Min(3)])
-            .direction(Direction::Vertical)
-            .split(chunks[1]);
-
-        // right chunk
-
-        if self.contact_idx.selected().is_some() {
-            self.render_chats(f, !contact_selected, chat_block[0]);
-            self.render_chat_bar(f, true, chat_block[1]);
-        } else {
-            self.render_chats(f, !contact_selected, chunks[1]);
-        }
-
+        self.render_main_screen(f, inner_block);
         f.render_widget(main_block, area);
     }
 

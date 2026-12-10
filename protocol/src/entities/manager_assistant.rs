@@ -33,6 +33,7 @@ use conandatabase::{
     rusqlite::Connection,
 };
 use openmls::{
+    extensions::UnknownExtension,
     framing::ApplicationMessage,
     group::{GroupId, MlsGroup, QueuedProposal, StagedCommit},
     messages::proposals::Proposal,
@@ -45,7 +46,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use safelog::DisplayRedacted;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     sync::{Arc, RwLock},
 };
@@ -254,7 +255,6 @@ impl CommandHandler {
 
         self.asst_sndr
             .send(Internal::IPCCmd(IPCCmd::GroupConnect(dbgroup.id)))?;
-        Log::debug("checkpoint 1");
         Ok(())
     }
 
@@ -326,32 +326,46 @@ impl CommandHandler {
         raw_msg: &[u8],
     ) -> Result<(), Box<dyn Error>> {
         let (mls_msg, _) = MlsMessageIn::tls_deserialize_bytes(raw_msg)?;
-        let mut groups = self.groups.write().unwrap();
         let dbgroup = self.dbconn.get_group_by_group_id(group_id)?;
-        let Some((group, _rt_table)) = groups.get_mut(&dbgroup.id) else {
+        let message = mls_msg.clone().try_into_protocol_message()?;
+        let processed_message = if let Ok(mut groups) = self.groups.write()
+            && let Some((group, _rt_table)) = groups.get_mut(&dbgroup.id)
+        {
+            group.process_message(&self.provider, message)?
+        } else {
             self.asst_sndr
                 .send(Internal::Msg(Msg::InitiateGroup(dbgroup.group_id)))?;
+            Log::debug("Initiate Group");
             return Err(ConanError::NotFound("Group".to_string()).into());
         };
-        let message = mls_msg.clone().try_into_protocol_message()?;
-        let processed_message = group.process_message(&self.provider, message)?;
-        let sender_addr = processed_message.credential().to_addr();
+        let sender_addr: [u8; 32] = processed_message
+            .credential()
+            .serialized_content()
+            .try_into()
+            .unwrap();
         let content = processed_message.into_content();
         match content {
             // Application message will always send `CustomMsg`
             ProcessedMessageContent::ApplicationMessage(msg) => {
+                Log::debug("Application Message");
                 self.process_application_message(peer_idx, group_id, msg, &sender_addr)?;
             }
             ProcessedMessageContent::ProposalMessage(proposal) => {
+                Log::debug("Proposal Message");
                 self.handle_proposal_message(group_id, &proposal, &sender_addr)?;
             }
             ProcessedMessageContent::StagedCommitMessage(commit) => {
+                Log::debug("Staged Commit Message");
                 self.handle_staged_commit_messsage(group_id, &sender_addr, *commit)?;
             }
             _ => {}
         }
         // forwarding whatever message we get to other members
-        self.forward_message(raw_msg, dbgroup.id, group)?;
+        if let Ok(mut groups) = self.groups.write()
+            && let Some((group, _)) = groups.get_mut(&dbgroup.id)
+        {
+            self.forward_message(raw_msg, dbgroup.id, group)?;
+        }
         Ok(())
     }
 
@@ -447,14 +461,13 @@ impl CommandHandler {
         sender_addr: &[u8; 32],
         commit: StagedCommit,
     ) -> Result<(), Box<dyn Error>> {
-        let mut groups = self.groups.write().unwrap();
+        let mut groups = self.groups.try_write().unwrap();
         let dbgroup = self.dbconn.get_group_by_group_id(group_id)?;
         let Some((group, _rt_table)) = groups.get_mut(&dbgroup.id) else {
             self.asst_sndr
                 .send(Internal::Msg(Msg::InitiateGroup(dbgroup.group_id)))?;
             return Err(ConanError::NotFound("Group".to_string()).into());
         };
-        Log::debug("Staged Commit Message");
         if !group.is_admin(sender_addr)? {
             let db_peer = self
                 .dbconn
@@ -590,6 +603,16 @@ impl CommandHandler {
         let (group, _) = groups.get_mut(&dbgrp.id).ok_or(ConanGroupError::NotFound)?;
         // if sender is not an admin, do nothing
         if !group.is_admin(&sender.address)? {
+            Log::debug("checkpoint 4");
+            let who = if sender_addr == peer_addr {
+                "you"
+            } else {
+                "someone"
+            };
+            self.msg_sen.send(IPCRes::Notification(format!(
+                "{} tried to remove {}.",
+                sender.name, who
+            )))?;
             // FEATURE: make an alarming signal
             // self.asst_sndr.send(Internal::Msg(Msg::Suspicious()));
             return Ok(());
@@ -602,7 +625,10 @@ impl CommandHandler {
                 "You were kicked out from {}",
                 dbgrp.name
             )))?;
+            Log::debug("checkpoint 2");
             self.dbconn.delete_group(dbgrp.id)?;
+        } else {
+            Log::err("Self peer & target peer mismatch");
         }
         Ok(())
     }

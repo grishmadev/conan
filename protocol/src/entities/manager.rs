@@ -413,7 +413,9 @@ impl Manager {
                     _ => unimplemented!(),
                 };
                 if let Err(err) = res {
-                    Log::err(&format!("Error in Msg: {err:?}"));
+                    eprintln!("ERR DUMP:\n{:#?}", err.source());
+                    Log::err(&format!("Error in Msg: {err:#?}"));
+                    _ = msg_sender.send(IPCRes::Error(format!("Error in Msg: {err}")));
                 }
             }
         });
@@ -429,7 +431,7 @@ impl Manager {
         // getting only enough members to connect
         let members_to_connect = self.get_connecting_members(dbgroup.id)?;
         Log::debug("Connect Group");
-        Log::debug(&format!("members to connect to: {members_to_connect:#?}"));
+        Log::debug(&format!("members to connect to: {members_to_connect:?}"));
 
         let mut set = tokio::task::JoinSet::new();
 
@@ -505,10 +507,6 @@ impl Manager {
     fn send_msg(&self, grp: &mut MlsGroup, msg: &Msg) -> Result<(), Box<dyn Error>> {
         Log::debug("Send message called");
         let members = grp.get_members()?;
-        let peers = self.peers.read().unwrap();
-        for p in peers.iter() {
-            Log::debug(&format!("active peers: {:?} => {:?}", p.0, p.1.id));
-        }
         for m in &members {
             let msg = msg.clone();
             // fanning out to connected active members
@@ -519,10 +517,14 @@ impl Manager {
             if peer.id == 1 {
                 continue;
             }
-            if let Some(peer) = peers.get(&peer.id) {
+            if let Ok(peers) = self.peers.read()
+                && let Some(peer) = peers.get(&peer.id)
+            {
                 Log::debug(&format!("needed peer: {}", peer.id));
                 peer.command_sender.send(SlaveCmd::Msg(msg))?;
             } else {
+                // sending command to the workers to connect the missing peer
+                self.worker_sender.send(IPCCmd::Connect(peer.id))?;
                 Log::err(&format!("Targetted Peer (id: {}) not found", peer.id));
             }
         }
@@ -586,10 +588,7 @@ impl Manager {
         // sending remove from group
         self.send_custom(
             grp,
-            CustomMsg::RemoveFromGroup(
-                grp.group_id().to_vec(),
-                *HsId::from_str(&peer.address)?.as_ref(),
-            ),
+            CustomMsg::RemoveFromGroup(grp.group_id().to_vec(), peer.address),
         )?;
         let commit = grp.remove_member(&peer, &self.provider, &signer)?;
         self.send_commit(grp, &commit)?;
@@ -600,10 +599,10 @@ impl Manager {
 
     /// Promote a member to admin in a group
     /// # Errors
-    pub fn promote_member(&self, grp: &mut MlsGroup, peer_idx: u16) -> Result<(), Box<dyn Error>> {
+    pub fn promote_member(&self, grp: &mut MlsGroup, peer_id: u16) -> Result<(), Box<dyn Error>> {
         let peer = self
             .dbconn
-            .get_peer_from_id(peer_idx)?
+            .get_peer_from_id(peer_id)?
             .ok_or(DatabaseError::NotFound)?;
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
         let commit = grp.promote_to_admin(&peer, &self.provider, &signer)?;
@@ -613,10 +612,10 @@ impl Manager {
 
     /// Demote a member from admin in a group
     /// # Errors
-    pub fn demote_member(&self, grp: &mut MlsGroup, peer_idx: u16) -> Result<(), Box<dyn Error>> {
+    pub fn demote_member(&self, grp: &mut MlsGroup, peer_id: u16) -> Result<(), Box<dyn Error>> {
         let peer = self
             .dbconn
-            .get_peer_from_id(peer_idx)?
+            .get_peer_from_id(peer_id)?
             .ok_or(DatabaseError::NotFound)?;
         let (signer, _, _) = MlsGroup::signer_from_expanded_key(&self.identity_key);
         let commit = grp.demote_to_member(&peer, &self.provider, &signer)?;

@@ -131,6 +131,7 @@ impl ServerHandler {
                 self.group_connect(idx)?;
             }
             IPCCmd::InitiateGroup(grp_id) => {
+                Log::debug("Initiate Group Server");
                 self.initiate_group(&grp_id)?;
             }
             IPCCmd::GroupList => {
@@ -146,6 +147,7 @@ impl ServerHandler {
                 self.group_text(grp_idx, &text)?;
             }
             IPCCmd::Promote(group_idx, peer_idx) => {
+                Log::debug(&format!("promote member {group_idx} in grp {peer_idx}"));
                 self.promote(group_idx, peer_idx)?;
             }
             IPCCmd::Demote(group_idx, peer_idx) => {
@@ -366,7 +368,10 @@ impl ServerHandler {
         #[allow(clippy::cast_possible_truncation)]
         self.manager.dbconn.delete_group(idx)?;
         if let Some((mut group, _)) = self.manager.groups.write().unwrap().remove(&idx) {
+            Log::err("deleted from OpenMLS");
             group.delete(self.manager.provider.storage())?;
+        } else {
+            Log::err("Could not delete from OpenMLS");
         }
         self.manager.msg_sender.send(IPCRes::DeletedGroup(idx))?;
         Ok(())
